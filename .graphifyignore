@@ -1,0 +1,11 @@
+dist/
+graphify-out/
+tools/graph.py
+*.exe
+*.ico
+*.png
+*.md
+*.manifest
+*.log
+*.txt
+*.zip
