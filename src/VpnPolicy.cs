@@ -27,6 +27,12 @@ namespace Guardian
             Reset();
         }
 
+        // A network notification can invalidate a decision before a command is issued.
+        internal VpnPolicy Copy()
+        {
+            return new VpnPolicy { phase=this.phase, sinceUtc=this.sinceUtc, Detail=this.Detail };
+        }
+
         public void Reset()
         {
             phase = Phase.Observing;

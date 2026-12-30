@@ -12,8 +12,8 @@ using Microsoft.Win32;
 [assembly: AssemblyTitle(Guardian.Brand.Title)]
 [assembly: AssemblyProduct(Guardian.Brand.Title)]
 [assembly: AssemblyDescription("Локальный контроль ChatGPT и WireSock")]
-[assembly: AssemblyVersion("1.3.1.0")]
-[assembly: AssemblyFileVersion("1.3.1.0")]
+[assembly: AssemblyVersion("1.4.0.0")]
+[assembly: AssemblyFileVersion("1.4.0.0")]
 
 namespace Guardian
 {
@@ -76,21 +76,23 @@ namespace Guardian
             if(engine.Closing) return;
             var a=engine.App;
             var s=engine.Vpn;
-            bool pending=a==null || (Wire.Enabled && s==null);
+            bool pending=a==null || (Wire.Enabled && (s==null || engine.Rechecking));
             bool normal=!pending && a.Alive && !a.Unknown && a.Admin && a.Packaged &&
                 (!Wire.Enabled || (s.Known && s.Connected && s.Locked && s.SafeConfig && s.Managed && s.OpenAi));
             bool partial=!engine.Options.ChatAuto || (Wire.Enabled && !engine.Options.VpnAuto);
-            string state=engine.Options.Paused?Brand.Paused:engine.Switching?"Смена VPN":engine.Updating?"Обновление ChatGPT":pending?(Wire.Enabled?"Проверяю подключение":"Проверяю Codex"):!normal?"Требуется внимание":partial?"Частичный контроль":Brand.Healthy;
-            icon.Icon=StatusIcon(engine.Options.Paused||partial||engine.Switching?2:pending||engine.Updating?1:normal?0:2);
-            icon.Text=Brand.Title+" · "+state;
+            string state=engine.Options.Paused?Brand.Paused:engine.Switching?"Смена VPN":engine.Updating?"Обновление ChatGPT":engine.Rechecking?"Уточняю статус VPN":pending?(Wire.Enabled?"Проверяю подключение":"Проверяю Codex"):!normal?"Требуется внимание":partial?"Частичный контроль":Brand.Healthy;
+            var mark=StatusIcon(engine.Options.Paused||partial||engine.Switching?2:pending||engine.Updating?1:normal?0:2);
+            if(icon.Icon!=mark) icon.Icon=mark;
+            string tip=Brand.Title+" · "+state;
+            if(icon.Text!=tip) icon.Text=tip;
             pause.Visible=!engine.Options.Paused; resume.Visible=engine.Options.Paused;
             pause.Enabled=resume.Enabled=quit.Enabled=!engine.Switching;
-            if(panel.Visible) panel.RefreshState();
+            if(panel.Visible && panel.WindowState!=FormWindowState.Minimized) panel.RefreshState();
         }
         protected override void ExitThreadCore()
         {
             if(!engine.Closing) {
-                engine.Closing=true; pulse.Stop(); pulse.Dispose();
+                pulse.Stop(); pulse.Dispose(); engine.Dispose();
                 engine.Log.Add("Дежурство завершено");
                 icon.Visible=false; icon.Dispose(); menu.Dispose(); panel.Dispose();
                 foreach(Icon i in marks) if(i!=null) i.Dispose();
@@ -172,6 +174,12 @@ namespace Guardian
             using(var single=new Mutex(true,@"Local\CodexGuardian.8d7e9c2a",out first)) {
                 if(!first) return 0;
                 try {
+                    // Logon tasks may run below the normal priority of desktop applications.
+                    try {
+                        using(var self=Process.GetCurrentProcess())
+                            if(self.PriorityClass==ProcessPriorityClass.BelowNormal)
+                                self.PriorityClass=ProcessPriorityClass.Normal;
+                    } catch(System.ComponentModel.Win32Exception) {}
                     Application.SetUnhandledExceptionMode(UnhandledExceptionMode.ThrowException);
                     using(var tray=new Tray()) Application.Run(tray);
                     return 0;

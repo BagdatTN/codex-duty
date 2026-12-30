@@ -34,7 +34,7 @@ function Assert-DutyTarget {
     }
     if((Test-Path -LiteralPath $root) -or $Task){
         if(!(Test-Path -LiteralPath $marker -PathType Leaf) -or
-            [IO.File]::ReadAllText($marker).Trim() -notin @('Дежурный по Codex 1.2','Дежурный по Codex 1.3')){
+            [IO.File]::ReadAllText($marker).Trim() -notin @('Дежурный по Codex 1.2','Дежурный по Codex 1.3','Дежурный по Codex 1.4')){
             throw 'Не удалось подтвердить владельца папки установки.'
         }
     }

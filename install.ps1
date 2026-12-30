@@ -71,7 +71,7 @@ try {
     if($existing){ Stop-DutyTask }
     [void][IO.Directory]::CreateDirectory($data)
     $writing=$true
-    [IO.File]::WriteAllText($marker,($taskName+' 1.3'),$utf8)
+    [IO.File]::WriteAllText($marker,($taskName+' 1.4'),$utf8)
     [IO.File]::WriteAllLines($modeFile,[string[]]$lines,$utf8)
     Copy-Item -LiteralPath $source -Destination $exe -Force
     Copy-Item -LiteralPath $iconSource -Destination $iconFile -Force

@@ -1,5 +1,8 @@
 using System;
 using System.IO;
+using System.Diagnostics;
+using System.Net.NetworkInformation;
+using System.Threading;
 using System.Linq;
 using System.Text;
 using System.Threading.Tasks;
@@ -89,7 +92,34 @@ namespace Guardian
         }
     }
 
-    internal sealed class Engine
+    // The status command has its own timeout. Also bound waits outside that command
+    // (service lookup, network adapters, process creation) without piling up workers.
+    internal sealed class StatusReader
+    {
+        Task<WireStatus> worker;
+        readonly Stopwatch elapsed=new Stopwatch();
+        internal async Task<WireStatus> Read(Func<WireStatus> inspect,int budgetMs)
+        {
+            if(worker!=null && !worker.IsCompleted) return Late();
+            elapsed.Restart();
+            var current=worker=Task.Run(inspect);
+            if(await Task.WhenAny(current,Task.Delay(budgetMs))==current) return await current;
+            ObserveLateResult(current);
+            return Late();
+        }
+        async static void ObserveLateResult(Task<WireStatus> pending)
+        {
+            try { await pending.ConfigureAwait(false); }
+            catch(Exception) { /* The timed-out observation has already been discarded. */ }
+        }
+        WireStatus Late()
+        {
+            return new WireStatus { TimedOut=true, Source="deadline",StatusMs=elapsed.ElapsedMilliseconds,
+                Notice="Затянулась локальная проверка WireSock" };
+        }
+    }
+
+    internal sealed class Engine : IDisposable
     {
         internal Settings Options;
         internal readonly Journal Log;
@@ -97,19 +127,33 @@ namespace Guardian
         internal StoreState Store=new StoreState();
         internal bool Updating { get { return Store.Installing || (Store.Hold(DateTime.UtcNow) && (App==null || !App.Alive)); } }
         internal WireStatus Vpn;
-        internal DateTime ChatAt,VpnAt;
+        internal DateTime ChatAt,VpnAt,LastVpnConfirmed;
+        internal bool RetryVpn;
+        internal bool NetworkSettling { get { return Vpn!=null && Vpn.Source=="network"; } }
+        internal bool Rechecking { get { return (RetryVpn || NetworkSettling) && App!=null && App.Alive && !App.Unknown && App.Admin && App.Packaged; } }
+        readonly StatusReader statusReader=new StatusReader();
+        readonly Stopwatch uiClock=Stopwatch.StartNew(), vpnClock=new Stopwatch(), chatClock=new Stopwatch();
+        long lastPulse,maxGap;
+        internal bool CheckingWeb;
+        internal int BusySeconds { get { return (int)(VpnBusy?vpnClock:chatClock).Elapsed.TotalSeconds; } }
+        internal string BusyLabel { get { return Switching?"Смена VPN":VpnBusy?(CheckingWeb?"Сайты":"WireSock"):"ChatGPT"; } }
         internal string ChatNote="", VpnNote="";
         internal bool ChatBusy,VpnBusy,Switching,Closing;
         internal int Recoveries;
         internal Action Changed=delegate {};
         internal Action<string> Alert=delegate {};
         internal readonly DateTime Born=DateTime.Now;
-        readonly VpnPolicy vpnPolicy=new VpnPolicy();
+        VpnPolicy vpnPolicy=new VpnPolicy();
         readonly ChatPolicy chatPolicy=new ChatPolicy();
         readonly StoreMonitor storeMonitor=new StoreMonitor();
+        readonly ChatWatch chatWatch;
+        readonly ReportSchedule reports=new ReportSchedule();
+        internal readonly VpnSchedule Schedule=new VpnSchedule(DateTime.UtcNow);
+        int exitSignal, observedExits;
+        bool forceChat,addressWatch,availabilityWatch;
         Guid loggedStart,loggedFinish;
         bool storeWarning;
-        DateTime nextChat,nextVpn,serviceLost,serviceRetry,webDue,lastReport;
+        DateTime nextChat,serviceLost,serviceRetry,webDue;
         string prevChat,prevVpn,lastServiceError;
         bool pendingStart,wasPaused;
         readonly bool sample;
@@ -122,6 +166,26 @@ namespace Guardian
             wasPaused=Options.Paused;
             Log=new Journal(sample);
             Log.Add("Дежурный заступил на пост");
+            if(!sample) {
+                chatWatch=new ChatWatch(()=>Interlocked.Increment(ref exitSignal));
+                if(!Wire.Enabled) return;
+                try {
+                    NetworkChange.NetworkAddressChanged+=OnAddress;
+                    addressWatch=true;
+                    NetworkChange.NetworkAvailabilityChanged+=OnAvailability;
+                    availabilityWatch=true;
+                } catch(Exception) { Log.Add("Сетевые уведомления Windows ограничены · плановые проверки продолжаются"); }
+            }
+        }
+        void OnAddress(object sender,EventArgs e) { Schedule.NetworkChanged(); }
+        void OnAvailability(object sender,NetworkAvailabilityEventArgs e) { Schedule.NetworkChanged(); }
+        public void Dispose()
+        {
+            if(Closing) return;
+            Closing=true;
+            if(addressWatch) NetworkChange.NetworkAddressChanged-=OnAddress;
+            if(availabilityWatch) NetworkChange.NetworkAvailabilityChanged-=OnAvailability;
+            if(chatWatch!=null) chatWatch.Dispose();
         }
 
         internal void Configure(string message)
@@ -134,6 +198,7 @@ namespace Guardian
             chatPolicy.ShouldLaunch(DateTime.UtcNow,false,false,false);
             ChatNote=VpnNote="";
             CheckSoon();
+            Report();
             Changed();
         }
         internal void ChooseAppearance(Appearance choice)
@@ -156,34 +221,64 @@ namespace Guardian
             Options.PauseUntil=minutes>0?DateTime.UtcNow.AddMinutes(minutes):DateTime.MinValue;
             Configure(minutes>0?"Восстановление приостановлено на "+minutes+" мин":"Автовосстановление возобновлено");
         }
-        internal void CheckSoon() { nextChat=nextVpn=webDue=DateTime.MinValue; }
+        internal void CheckSoon()
+        {
+            forceChat=true;
+            if(Wire.Enabled) Schedule.Request();
+        }
         internal void Tick()
         {
             if(sample || Closing) return;
+            long pulse=uiClock.ElapsedMilliseconds;
+            long gap=pulse-lastPulse;
+            lastPulse=pulse;
+            maxGap=Math.Max(gap,maxGap);
+            if(gap>5000) Log.Add("Пауза между обновлениями интерфейса · "+(gap/1000)+" с"+
+                (VpnBusy || ChatBusy?" · "+BusyLabel:""));
             if(wasPaused && !Options.Paused) Pause(0);
             DateTime utc=DateTime.UtcNow;
-            if(!ChatBusy && utc>=nextChat) InspectChat();
+            int exits=Volatile.Read(ref exitSignal);
+            bool urgent=forceChat || exits!=observedExits;
+            if(!ChatBusy && (urgent || utc>=nextChat)) {
+                observedExits=exits;
+                forceChat=false;
+                InspectChat(urgent);
+            }
             if(VpnDue(utc)) InspectVpn(null);
-            if((utc-lastReport).TotalSeconds>30) { Report(); lastReport=utc; }
+            if(reports.Overdue(utc) && (reports.Writes!=0 || pulse>=75000)) Report();
         }
-        internal bool VpnDue(DateTime utc) { return Wire.Enabled && !VpnBusy && utc>=nextVpn; }
-        internal void Report()
+        internal bool VpnDue(DateTime utc) { return Wire.Enabled && !VpnBusy && Schedule.Due(utc); }
+        internal void Report(bool heartbeat=false,bool force=false)
         {
             if(sample) return;
             try {
                 string path=Path.Combine(AppDomain.CurrentDomain.BaseDirectory,"Data","status.txt");
-                var lines=new[]{"guardian="+Born.ToString("s"),"updated="+DateTime.Now.ToString("s"),
-                    "mode="+Installation.Mode,"chatAt="+ChatAt.ToString("s"),"vpnAt="+(Wire.Enabled?VpnAt.ToString("s"):"disabled"),
-                    "chat="+(App==null?"pending":App.Description),"chatPid="+(App==null?0:App.Pid),
+                var utc=DateTime.UtcNow;
+                var fields=new[]{"mode="+Installation.Mode,"chat="+(App==null?"pending":App.Description),"chatPid="+(App==null?0:App.Pid),
+                    "appearance="+Options.Look,"theme="+(Theme.Dark?"Dark":"Light"),
                     "mark="+Marks.Names[Options.Mark],"storeLog="+(Store.Unavailable?"unavailable":"ok"),
                     "storeInstalling="+Store.Installing,"storeWaitUntil="+(Store.Hold(DateTime.UtcNow) && !Store.Installing?Store.ReadyAt.ToLocalTime().ToString("s"):""),
-                    "vpn="+(!Wire.Enabled?"disabled":Vpn==null?"pending":Vpn.Country),"connected="+(Vpn!=null && Vpn.Connected),
-                    "killSwitch="+(Vpn!=null && Vpn.Locked),"chatHttp="+(Vpn==null?0:Vpn.ChatCode),
-                    "webHttp="+(Vpn==null?0:Vpn.WebCode),"paused="+Options.Paused,
+                    "vpn="+(!Wire.Enabled?"disabled":Vpn==null?"pending":Vpn.Known?Vpn.Country:"unknown"),"vpnKnown="+(Vpn!=null && Vpn.Known),
+                    "vpnSource="+(Vpn==null?"":Vpn.Source),"vpnRetry="+RetryVpn,
+                    "connected="+(Vpn==null || !Vpn.Known?"unknown":Vpn.Connected.ToString()),
+                    "killSwitch="+(Vpn==null || !Vpn.Known?"unknown":Vpn.Locked.ToString()),"chatHttp="+(Vpn==null?0:Vpn.ChatCode),
+                    "webHttp="+(Vpn==null?"0":Vpn.WebSkipped?"skipped":Vpn.WebCode.ToString()),"paused="+Options.Paused,
                     "chatAuto="+Options.ChatAuto,"vpnAuto="+Options.VpnAuto,"failover="+Options.Failover,
                     "primary="+(Wire.Enabled?Wire.Label(Options.Primary):""),"recoveries="+Recoveries,
                     "chatNote="+ChatNote,"vpnNote="+VpnNote,"switching="+Switching};
-                File.WriteAllLines(path,lines,Encoding.UTF8);
+                string key=String.Join("\n",fields);
+                if(!reports.Due(utc,key,heartbeat,force)) return;
+                var timing=new[]{"guardian="+Born.ToString("s"),"updated="+utc.ToLocalTime().ToString("s"),
+                    "chatAt="+ChatAt.ToString("s"),"vpnAt="+(Wire.Enabled?VpnAt.ToString("s"):"disabled"),
+                    "chatFullChecks="+chatWatch.FullChecks,"chatFastChecks="+chatWatch.FastChecks,"chatExits="+observedExits,
+                    "vpnStatusMs="+(Vpn==null?0:Vpn.StatusMs),"vpnStage="+(VpnBusy?BusyLabel:"idle"),
+                    "vpnLastConfirmed="+(LastVpnConfirmed.Year>1?LastVpnConfirmed.ToString("s"):""),
+                    "vpnNext="+(Wire.Enabled?Schedule.Next.ToLocalTime().ToString("s"):"disabled"),"vpnIntervalSec="+Schedule.Interval,
+                    "vpnReason="+(Wire.Enabled?Schedule.Reason:"disabled"),"vpnChecks="+Schedule.Checks,"networkChanges="+Schedule.Changes,
+                    "networkEvents="+(addressWatch && availabilityWatch),
+                    "uiMaxIntervalMs="+maxGap,"reportWrites="+(reports.Writes+1)};
+                File.WriteAllLines(path,timing.Concat(fields),Encoding.UTF8);
+                reports.Saved(utc,key);
             } catch(IOException) {} catch(UnauthorizedAccessException) {}
         }
         void Note(ref string previous,string current)
@@ -210,17 +305,23 @@ namespace Guardian
             }
             if(state.Hold(now)) nextChat=state.Next(now);
         }
-        async void InspectChat()
+        async void InspectChat(bool forceFull)
         {
-            ChatBusy=true;
+            ChatBusy=true; chatClock.Restart();
             nextChat=DateTime.UtcNow.AddSeconds(30);
             try {
                 var store=await Task.Run(()=>storeMonitor.Poll());
-                var app=await Task.Run(()=>Chat.Inspect());
+                if(Closing) return;
+                var app=await Task.Run(()=>chatWatch.Inspect(forceFull));
                 if(Closing) return;
                 App=app;
                 ObserveStore(store,DateTime.UtcNow);
                 ChatAt=DateTime.Now;
+                if(!store.Hold(DateTime.UtcNow)) {
+                    if(app.Alive && app.Packaged && app.Admin && !app.Unknown)
+                        nextChat=Schedule.StaggerChat(nextChat);
+                    else nextChat=DateTime.UtcNow.AddSeconds(30);
+                }
                 bool active=Options.ChatAuto && !Options.Paused;
                 string state=app.Unknown ? "Не удалось проверить ChatGPT" : app.Alive?"ChatGPT работает · "+app.Description:"ChatGPT закрыт";
                 Note(ref prevChat,state);
@@ -233,7 +334,8 @@ namespace Guardian
                 if(launch && !Closing && Options.ChatAuto && !Options.Paused) {
                     // Recheck immediately before launching in case a Store update already relaunched the app.
                     var latest=await Task.Run(()=>storeMonitor.Poll());
-                    var check=await Task.Run(()=>Chat.Inspect());
+                    if(Closing) return;
+                    var check=await Task.Run(()=>chatWatch.Inspect(true));
                     if(Closing) return;
                     var now=DateTime.UtcNow;
                     ObserveStore(latest,now);
@@ -251,7 +353,7 @@ namespace Guardian
             } catch(Exception ex) {
                 ChatNote="Ошибка проверки или запуска";
                 Note(ref prevChat,"ChatGPT · "+ex.Message);
-            } finally { ChatBusy=false; if(!Closing) { Report(); Changed(); } }
+            } finally { chatClock.Stop(); ChatBusy=false; if(!Closing) { Report(!Wire.Enabled,forceFull); Changed(); } }
         }
         internal void Manual(string target)
         {
@@ -259,58 +361,97 @@ namespace Guardian
                 vpnPolicy.Reset(); InspectVpn(target);
             }
         }
-        async Task<WireStatus> SampleNetwork(bool force)
+        async Task<WireStatus> SampleNetwork(bool force,Func<WireStatus> inspect,Action<WireStatus> web)
         {
-            var s=await Task.Run(()=>Wire.Inspect());
-            if(!Wire.CanProbe(s)) {
-                webDue=DateTime.MinValue;
-                return s;
-            }
+            var s=await statusReader.Read(inspect,(Wire.StatusSeconds+5)*1000);
+            if(Closing || (!Switching && Schedule.Pending)) return s;
+            if(!Wire.CanProbe(s)) { webDue=DateTime.MinValue; return s; }
             if(force || Vpn==null || s.Profile!=Vpn.Profile || !Wire.CanProbe(Vpn) || DateTime.UtcNow>=webDue) {
-                await Task.Run(()=>Wire.CheckWeb(s));
-                webDue=DateTime.UtcNow.AddSeconds(s.OpenAi && s.Connected ? 80:20);
+                CheckingWeb=true;
+                try { await Task.Run(()=>web(s)); }
+                finally { CheckingWeb=false; }
+                webDue=DateTime.UtcNow.AddSeconds(VpnSchedule.Healthy(s)?50:4);
             } else {
-                s.Internet=Vpn.Internet; s.OpenAi=Vpn.OpenAi; s.ChatCode=Vpn.ChatCode; s.WebCode=Vpn.WebCode;
+                s.Internet=Vpn.Internet; s.OpenAi=Vpn.OpenAi; s.ChatCode=Vpn.ChatCode; s.WebCode=Vpn.WebCode; s.WebSkipped=Vpn.WebSkipped;
             }
             return s;
         }
         internal void RecordVpn(WireStatus s)
         {
+            // One prompt retry after a missing reply. Never let an old status drive recovery.
+            bool firstMiss=s.TimedOut && (Vpn==null || !Vpn.TimedOut);
+            RetryVpn=firstMiss && !Switching && s.Link && s.ServiceUp && s.SafeConfig && s.Managed &&
+                (Vpn==null || (Vpn.Known && Vpn.Connected && Vpn.Locked && Vpn.SafeConfig && Vpn.OpenAi &&
+                 Vpn.Profile==s.Profile && DateTime.Now-LastVpnConfirmed<TimeSpan.FromSeconds(90)));
+            if(s.Known && s.StatusMs>=7000 && (Vpn==null || !Vpn.Known || Vpn.StatusMs<7000))
+                Log.Add("WireSock ответил с задержкой · "+Math.Round(s.StatusMs/1000.0,1)+" с");
             Vpn=s; VpnAt=DateTime.Now;
-            string state=!s.ServiceUp?"Служба WireSock недоступна":!s.Link?"Нет сети Wi-Fi или Ethernet":
-               !s.Known?"WireSock не сообщил состояние":!s.Connected?"VPN отключён":
+            if(s.Known) LastVpnConfirmed=VpnAt;
+            string state=s.TimedOut?s.Notice+(firstMiss && !Switching?" · повтор через 5 с":" · статус VPN неизвестен"):
+               !s.ServiceUp?"Служба WireSock недоступна":!s.Link?"Нет сети Wi-Fi или Ethernet":
+               !s.Known?s.Notice:!s.Connected?"VPN отключён":!s.Managed?"Другой профиль · только наблюдение":
+               !s.SafeConfig || !s.Locked?"VPN · блокировка сети не подтверждена":
                "VPN · "+s.Country+(s.Locked?" · Kill Switch включён":" · блокировка не подтверждена")+
                (!s.Internet?" · нет интернета":s.OpenAi?" · ChatGPT доступен":" · нет ответа ChatGPT");
             Note(ref prevVpn,state);
         }
         async void InspectVpn(string requested)
         {
-            if(!Wire.Enabled) return;
-            VpnBusy=true;
-            nextVpn=DateTime.UtcNow.AddSeconds(30);
+            if(sample || !Wire.Enabled) return;
+            await CheckVpn(requested,Wire.Inspect,s=>{
+                if(!Switching && Schedule.Reason=="periodic" && Wire.CanProbe(s))
+                    Wire.CheckRoutine(s);
+                else Wire.CheckWeb(s);
+            });
+        }
+        internal async Task CheckVpn(string requested,Func<WireStatus> inspect,Action<WireStatus> web)
+        {
+            if(!Wire.Enabled || VpnBusy || Closing || (requested!=null && (sample || !Wire.HasBackup || !Wire.Allowed(requested)))) return;
+            VpnBusy=true; vpnClock.Restart();
+            bool force=Schedule.Begin(DateTime.UtcNow);
+            bool promptRetry=false;
+            WireStatus outcome=null;
             int epoch=revision;
             WireStatus expected=null;
+            var priorPolicy=vpnPolicy;
             try {
                 if(requested==null) {
-                    var s=await SampleNetwork(false);
-                    if(Closing) return;
+                    var s=await SampleNetwork(force,inspect,web);
+                    // Do not recover a tunnel using a result collected across a network change.
+                    if(Closing || Schedule.Pending) return;
+                    outcome=s;
+                    promptRetry=s.TimedOut && (Vpn==null || !Vpn.TimedOut);
                     RecordVpn(s);
-                    bool active=epoch==revision && Options.VpnAuto && !Options.Paused;
+                    bool active=!sample && epoch==revision && Options.VpnAuto && !Options.Paused;
                     var utc=DateTime.UtcNow;
                     if(!s.ServiceUp && active && s.Managed && s.SafeConfig) {
                         if(serviceLost==DateTime.MinValue) serviceLost=utc;
-                        if(utc>=serviceLost.AddMinutes(2) && utc>=serviceRetry) {
-                            serviceRetry=utc.AddMinutes(10);
-                            Log.Add("Пробуем запустить службу WireSock");
-                            await Task.Run(()=>Wire.RestartStoppedService());
-                            nextVpn=DateTime.UtcNow.AddSeconds(5);
+                        if(utc>=serviceLost.AddMinutes(2) && utc>=serviceRetry && !Schedule.Pending) {
+                            bool attempted=false;
+                            try {
+                                await Task.Run(()=>{
+                                    if(Schedule.Pending || epoch!=Volatile.Read(ref revision)) return;
+                                    attempted=true;
+                                    Wire.RestartStoppedService();
+                                });
+                            } finally {
+                                // A canceled observation must not consume the service retry window.
+                                if(attempted) serviceRetry=DateTime.UtcNow.AddMinutes(10);
+                            }
+                            if(!attempted) return;
+                            Log.Add("Проверили запуск службы WireSock");
+                            promptRetry=true;
                         }
                     } else { serviceLost=DateTime.MinValue; }
                     bool other=s.Profile!="" && !s.Managed;
                     bool allowed=active && s.ServiceUp && !s.Transitional && !other && s.SafeConfig && (!s.Connected || (s.Managed && s.Locked));
                     bool isBackup=Wire.HasBackup && s.Profile==Wire.Other(Options.Primary);
-                    var action=vpnPolicy.Step(utc,allowed,Wire.HasBackup && Options.Failover,s.Known,s.Link,s.Connected,isBackup,s.Internet,s.OpenAi);
-                    VpnNote=other?"Неизвестный профиль. Только наблюдение":!s.SafeConfig?"Проверьте настройки Kill Switch":
+                    if(Schedule.Pending || Closing || epoch!=revision) return;
+                    var decision=priorPolicy.Copy();
+                    var action=decision.Step(utc,allowed,Wire.HasBackup && Options.Failover,s.Known,s.Link,s.Connected,isBackup,s.Internet,s.OpenAi);
+                    if(Schedule.Pending) return;
+                    vpnPolicy=decision;
+                    VpnNote=s.TimedOut?s.Notice:other?"Неизвестный профиль. Только наблюдение":!s.SafeConfig?"Проверьте настройки Kill Switch":
                        s.Connected && !s.Locked?"Блокировка сети не подтверждена":s.Notice.Length>0?s.Notice:vpnPolicy.Detail;
                     if(action==VpnAction.None || !allowed || !s.Known || Options.Paused || !Options.VpnAuto || Closing || revision!=epoch) return;
                     expected=s;
@@ -319,26 +460,42 @@ namespace Guardian
                     Log.Add("Восстановление VPN · "+Wire.Label(requested));
                 } else Log.Add("Ручное переключение · "+Wire.Label(requested));
                 if(!Wire.Allowed(requested)) return;
-                Switching=true; Report(); VpnNote="Подключаем VPN · "+Wire.Label(requested);
-                Changed();
+                Switching=true; VpnNote="Подключаем VPN · "+Wire.Label(requested);
+                Report(); Changed();
                 var progress=new Progress<string>(m=>{ if(!Closing) {Log.Add(m); VpnNote=m; Changed();}});
-                await Task.Run(()=>Wire.Connect(requested,((IProgress<string>)progress).Report,expected));
-                var after=await SampleNetwork(true);
+                await Task.Run(()=>Wire.Connect(requested,((IProgress<string>)progress).Report,expected,()=>Schedule.Pending));
+                var after=await SampleNetwork(true,inspect,web);
                 if(Closing) return;
+                outcome=after;
                 RecordVpn(after);
-                VpnNote=after.Internet?"":"Ожидаем доступ к интернету";
+                VpnNote=!after.Known?after.Notice:after.Internet?"":"Ожидаем доступ к интернету";
                 lastServiceError=null;
-                Alert("VPN · "+after.Country+(after.OpenAi?" · ChatGPT доступен":" · проверяем доступ к ChatGPT"));
-                nextVpn=DateTime.UtcNow.AddSeconds(25);
+                Alert(after.Known?"VPN · "+after.Country+(after.OpenAi?" · ChatGPT доступен":" · проверяем доступ к ChatGPT"):"Ожидаем подтверждение от WireSock");
             } catch(Exception ex) {
+                if(ex is OperationCanceledException && expected!=null && Schedule.Pending) {
+                    if(revision==epoch) vpnPolicy=priorPolicy;
+                    return;
+                }
+                RetryVpn=false;
                 VpnNote="Сбой WireSock. Подробности в журнале";
                 string error="WireSock · "+ex.Message;
                 if(lastServiceError!=error) { Log.Add(error); lastServiceError=error; Alert("Проверьте WireSock. Подробности в журнале дежурства"); }
-                if(Switching) { Vpn=null; webDue=DateTime.MinValue; }
-                nextVpn=DateTime.UtcNow.AddSeconds(15);
+                Vpn=new WireStatus { Source="error", Notice=VpnNote };
+                outcome=Vpn;
+                webDue=DateTime.MinValue;
             } finally {
-                Switching=false; VpnBusy=false;
-                if(!Closing) { Report(); Changed(); }
+                if(Schedule.Pending && !Closing) {
+                    // A busy network can invalidate several consecutive probes. Never
+                    // leave an old green status on screen while waiting for a fresh one.
+                    RetryVpn=false;
+                    webDue=DateTime.MinValue;
+                    VpnNote="Сеть изменилась · уточняю статус VPN";
+                    Vpn=new WireStatus { Source="network", Notice=VpnNote };
+                    outcome=null;
+                }
+                Schedule.Complete(DateTime.UtcNow,outcome,promptRetry);
+                vpnClock.Stop(); Switching=false; VpnBusy=false;
+                if(!Closing) { Report(true,force); Changed(); }
             }
         }
     }

@@ -65,6 +65,13 @@ namespace Guardian
                 !s.Connected && !s.Locked,"ambiguous status fails closed");
             s=new WireStatus();
             Assert(!Wire.Parse("unexpected output",s),"unknown status");
+            string partial="Connected to server using profile "+primary+"\nNetwork is locked (Kill Switch)";
+            foreach(int code in new[]{-1,2}) {
+                var failed=Wire.Interpret(new WireStatus{Profile=primary,Link=true,SafeConfig=true,ServiceUp=true},
+                    new Wire.Result{Code=code,Text=partial},12000);
+                Assert(!failed.Known && !failed.Connected && !failed.Locked && !Wire.CanProbe(failed),"discard partial CLI output");
+                Assert(failed.TimedOut==(code==-1) && failed.StatusMs==12000,"distinguish timeout from CLI error");
+            }
             Wire.Configure("","");
             Assert(!Wire.Enabled && !Wire.HasBackup && !Wire.Allowed(primary),"reset profiles");
         }

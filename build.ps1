@@ -22,7 +22,7 @@ foreach($helper in @('CheckChat','CheckWire')){
     Invoke-GuardianCompiler (@("/main:Guardian.$helper","/out:dist\$helper.exe","tests\$helper.cs")+$files)
 }
 if($Check){
-    foreach($test in @('VpnPolicyTests','OtherTests','ModeTests','StoreTests')) {
+    foreach($test in @('VpnPolicyTests','OtherTests','ModeTests','StoreTests','ChatWatchTests','ScheduleTests')) {
         $path='tests\'+$test+'.cs'
         if(!(Test-Path -LiteralPath $path)){ throw "Missing $path" }
         $main=if($test -eq 'VpnPolicyTests'){$test}else{'Guardian.'+$test}

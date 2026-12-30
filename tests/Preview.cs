@@ -21,6 +21,55 @@ namespace Guardian
             Check(b!=null,"Missing control "+label);
             b.PerformClick();Application.DoEvents();
         }
+        static void PumpUntil(Func<bool> done,int timeoutMs)
+        {
+            var watch=System.Diagnostics.Stopwatch.StartNew();
+            while(!done()) {
+                if(watch.ElapsedMilliseconds>timeoutMs) throw new Exception("UI did not advance");
+                Application.DoEvents();
+                System.Threading.Thread.Sleep(10);
+            }
+        }
+        static void SlowStatus(Dashboard form,Engine e)
+        {
+            if(!Wire.Enabled) return;
+            var previous=e.Vpn;
+            e.RecordVpn(previous);
+            int ticks=0,web=0;
+            using(var timer=new Timer {Interval=100})
+            using(var gate=new System.Threading.ManualResetEventSlim()) {
+                timer.Tick+=(o,a)=>ticks++;
+                timer.Start();
+                Func<WireStatus> delayed=delegate {
+                    gate.Wait(6000);
+                    return new WireStatus {TimedOut=true,Source="timeout",Notice="WireSock не ответил",Profile=Wire.First,
+                        ServiceUp=true,SafeConfig=true,Link=true};
+                };
+                Action<WireStatus> probe=delegate {web++;};
+                var pending=e.CheckVpn(null,delayed,probe);
+                Check(e.CheckVpn(null,delayed,probe).IsCompleted,"ignore duplicate status checks");
+                PumpUntil(()=>e.BusySeconds>=1 && ticks>=4,4000);
+                Check(e.VpnBusy && !pending.IsCompleted,"slow status is background work");
+                form.RefreshState();
+                Check(form.Controls.OfType<ActionButton>().Any(x=>x.Text.StartsWith("WireSock · ") && !x.Enabled),"elapsed status label");
+                Click(form,"Журнал");Click(form,"Настройки");Click(form,"Обзор");
+                Check(form.RefreshTimerEnabled && e.VpnBusy && !pending.IsCompleted,"navigation stays responsive");
+                gate.Set();
+                PumpUntil(()=>pending.IsCompleted,4000);
+                pending.GetAwaiter().GetResult();
+                form.RefreshState();
+                Check(!e.VpnBusy && e.Vpn!=null && e.Vpn.TimedOut && e.Rechecking && !e.Switching && web==0,"first timeout prompts a retry without probing or switching");
+                Snap(form,"slow-vpn"+(Wire.HasBackup?"-two":"-one"));
+                var second=e.CheckVpn(null,delayed,probe);
+                PumpUntil(()=>second.IsCompleted,4000);second.GetAwaiter().GetResult();
+                Check(!e.Rechecking && !e.Vpn.Known && !e.Switching && web==0,"warn on a second timeout");
+                Snap(form,"unknown-vpn"+(Wire.HasBackup?"-two":"-one"));
+                var restored=e.CheckVpn(null,()=>previous,probe);
+                PumpUntil(()=>restored.IsCompleted,4000);restored.GetAwaiter().GetResult();
+                Check(e.Vpn.Known && e.Vpn.Connected && !e.Rechecking && !e.Switching && web==1,"only fresh confirmation restores a healthy status");
+                Console.WriteLine("PASS: slow status, {0} UI ticks, navigation and safe timeout",ticks);
+            }
+        }
         static Engine Sample(int profiles)
         {
             Wire.Configure(profiles>0?"Дом":"",profiles==2?"Работа":"");
@@ -51,7 +100,17 @@ namespace Guardian
                 e.Changed=form.RefreshState;
                 form.StartPosition=FormStartPosition.Manual;
                 form.Location=new Point(-23000,-23000);
+                Check(!form.RefreshTimerEnabled,"dashboard clock stopped in tray");
                 form.Show();Application.DoEvents();
+                Check(form.RefreshTimerEnabled,"dashboard clock starts when shown");
+                form.WindowState=FormWindowState.Minimized;Application.DoEvents();
+                Check(!form.RefreshTimerEnabled,"minimized dashboard clock stopped");
+                form.WindowState=FormWindowState.Normal;Application.DoEvents();
+                Check(form.RefreshTimerEnabled,"dashboard clock resumes after restore");
+                form.Hide();Application.DoEvents();
+                Check(!form.RefreshTimerEnabled,"hidden dashboard clock stopped");
+                form.Show();Application.DoEvents();
+                Check(form.RefreshTimerEnabled,"hidden dashboard clock resumes");
                 Check(form.Text==Brand.Title && Application.ProductName==Brand.Title,"Window title");
                 bool system=Theme.Resolve(Appearance.System);
                 Check(Theme.Dark==system && e.Options.Look==Appearance.System,"system default");
@@ -88,11 +147,12 @@ namespace Guardian
                 Click(form,"Пульс");Click(form,"Робот");Check(e.Options.Mark==3,"robot");
                 form.SelectPage(0);
                 Click(form,"Пауза на 30 мин");Check(e.Options.Paused,"pause");Click(form,"Возобновить");Check(!e.Options.Paused,"resume");
+                if(profiles>0 && size=="") SlowStatus(form,e);
                 e.Options.ChatAuto=false;form.RefreshState();Snap(form,"partial"+suffix);e.Options.ChatAuto=true;
                 e.App=new ChatStatus();e.Store=new StoreState{Ended=DateTime.UtcNow.AddSeconds(-12)};
                 form.RefreshState();Snap(form,"waiting"+suffix);
                 Console.WriteLine("PASS: DPI {0}, profiles {1}, theme switching, 3 pages and controls",Design.Zoom,profiles);
-                form.Close();Application.DoEvents();Check(!form.Visible && !form.IsDisposed,"close to tray");
+                form.Close();Application.DoEvents();Check(!form.Visible && !form.IsDisposed && !form.RefreshTimerEnabled,"close to tray stops refresh");
             }
         }
         [STAThread]

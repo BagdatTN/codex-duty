@@ -95,8 +95,18 @@ namespace Guardian
             copy.Small=true;
             ApplyTheme();
             SelectPage(0);
-            clock.Tick+=(o,e)=>{if(Visible && WindowState!=FormWindowState.Minimized) RefreshState();};
-            clock.Start();
+            clock.Tick+=(o,e)=>{ if(Visible && WindowState!=FormWindowState.Minimized) RefreshState(); };
+            VisibleChanged+=UpdateClock;
+            Resize+=UpdateClock;
+        }
+        internal bool RefreshTimerEnabled { get { return clock.Enabled; } }
+        void UpdateClock(object sender,EventArgs e)
+        {
+            if(Disposing || IsDisposed) return;
+            bool active=Visible && WindowState!=FormWindowState.Minimized;
+            if(clock.Enabled==active) return;
+            clock.Enabled=active;
+            if(active) RefreshState();
         }
         void CopyLog()
         {
@@ -246,14 +256,15 @@ namespace Guardian
             pause.Symbol=o.Paused?Glyph.Resume:Glyph.Pause;
             pause.Enabled=!engine.Switching;
             check.Enabled=!engine.ChatBusy && !engine.VpnBusy;
-            check.Text=check.Enabled?"Проверить сейчас":"Проверяем…";
+            check.Text=check.Enabled?"Проверить сейчас":engine.BusySeconds<1?"Проверяем…":
+                engine.BusyLabel+" · "+engine.BusySeconds+" с";
             var s=engine.Vpn;
             if(Wire.Enabled) {
                 var current=s!=null && !String.IsNullOrEmpty(s.Profile)?Wire.Label(s.Profile):Wire.Label(o.Primary);
                 tip.SetToolTip(tabs[0],current);
                 if(manual!=null) {
                     manual.Enabled=!engine.VpnBusy && s!=null && s.Known && s.SafeConfig && s.Link && (s.Managed || String.IsNullOrEmpty(s.Profile));
-                    manual.Text=engine.Switching?"Подключаем…":s!=null && s.Connected ? "Сменить VPN" : "Подключить";
+                    manual.Text=engine.Switching?"Подключаем…":s!=null && s.Known && !s.Connected ? "Подключить" : "Сменить VPN";
                     tip.SetToolTip(manual,current+" · переключение временно прерывает VPN");
                 }
             }
@@ -342,18 +353,19 @@ namespace Guardian
             base.OnPaint(e);
             var g=e.Graphics;g.SmoothingMode=SmoothingMode.AntiAlias;
             var o=engine.Options;var a=engine.App;var s=engine.Vpn;
-            bool waiting=a==null || (Wire.Enabled && s==null);
+            bool waiting=a==null || (Wire.Enabled && (s==null || engine.Rechecking));
             bool healthy=!waiting && a.Alive && !a.Unknown && a.Admin && a.Packaged &&
                 (!Wire.Enabled || (s.Known && s.Connected && s.OpenAi && s.Locked && s.SafeConfig && s.Managed));
+            bool verifying=healthy && Wire.Enabled && engine.VpnBusy && engine.BusySeconds>=1 && !engine.Switching;
             bool partial=!o.ChatAuto || (Wire.Enabled && !o.VpnAuto);
             string caption=o.Paused?Brand.Paused+" до "+o.PauseUntil.ToLocalTime().ToString("HH:mm"):engine.Switching?"Смена VPN":
-                engine.Updating?"Обновление ChatGPT":waiting?"Проверяем":!healthy?"Требуется внимание":partial?"Часть функций отключена":Brand.Healthy;
-            Color color=o.Paused || partial || engine.Switching?Theme.Warning:waiting||engine.Updating?Theme.Accent:healthy?Theme.Good:Theme.Warning;
+                engine.Updating?"Обновление ChatGPT":engine.Rechecking?"Уточняю статус VPN":waiting || verifying?"Проверяем":!healthy?"Требуется внимание":partial?"Часть функций отключена":Brand.Healthy;
+            Color color=o.Paused || partial || engine.Switching?Theme.Warning:waiting||engine.Updating||verifying?Theme.Accent:healthy?Theme.Good:Theme.Warning;
             Marks.Draw(g,Design.U(22),Design.U(17),Design.U(39),o.Mark,null);
             Line(g,Brand.Title,72,12,280,26,18,Theme.Title,true);
             Design.Dot(g,73,45,7,color);
             DateTime stamp=!Wire.Enabled || engine.ChatAt<engine.VpnAt?engine.ChatAt:engine.VpnAt;
-            string suffix=stamp.Year>1?"   ·   Проверено в "+stamp.ToString("HH:mm:ss"):"";
+            string suffix=stamp.Year>1 && (!Wire.Enabled || (s!=null && s.Known && !verifying))?"   ·   Проверено в "+stamp.ToString("HH:mm:ss"):"";
             using(var f=Design.FontOf(12.6f))
                 if(Design.WidthOf(g,caption+suffix,f)>Design.U(275) && stamp.Year>1) suffix="   ·   "+stamp.ToString("HH:mm:ss");
             Line(g,caption+suffix,87,37,275,21,12.6f,Theme.Muted);
@@ -384,13 +396,23 @@ namespace Guardian
             if(Wire.Enabled) {
                 Heading(g,"WireSock VPN",Glyph.Globe,241);
                 bool connected=s!=null && s.Connected && s.Internet && s.Known && s.SafeConfig && s.Locked && s.Managed;
-                string vpnState=engine.Switching?"Смена VPN":s==null?"Проверка":!s.Link?"Нет сети":!s.Known?"Нет данных":!s.Connected?"Отключён":!s.Internet?"Нет интернета":s.Country;
-                StateLabel(g,vpnState,241,engine.Switching || s==null?Theme.Accent:connected?Theme.Good:Theme.Warning);
+                bool slow=engine.VpnBusy && !engine.Switching && engine.BusySeconds>=1;
+                string vpnState=engine.Switching?"Смена VPN":slow || s==null || engine.NetworkSettling?"Проверка":engine.RetryVpn?"Ждём ответ":
+                    s.TimedOut || s.Source=="error"?"Нет данных":!s.ServiceUp?"Нет службы":!s.Link?"Нет сети":
+                    !s.Known?"Нет данных":s.Transitional?"В процессе":!s.Connected?"Отключён":!Wire.CanProbe(s)?s.Country:!s.Internet?"Нет интернета":s.Country;
+                StateLabel(g,vpnState,241,engine.Switching || slow || engine.RetryVpn || engine.NetworkSettling || s==null?Theme.Accent:connected?Theme.Good:Theme.Warning);
                 string hint=!o.VpnAuto?"Восстановление выключено":engine.VpnNote!=""?engine.VpnNote:s==null?"Проверяем соединение":
                     (s.Locked?"Kill Switch включён":"Блокировка не подтверждена")+(Wire.HasBackup && s.Managed?"  ·  "+(s.Profile==o.Primary?"Основной профиль":"Резервный профиль"):"");
+                if(slow) hint=engine.CheckingWeb?"WireSock ответил · проверяю доступ к сайтам":"Жду ответа WireSock · "+engine.BusySeconds+" с";
+                else if(!engine.Switching && s!=null && s.TimedOut) {
+                    hint=engine.RetryVpn?"WireSock задержал ответ · повторяю проверку":s.Notice;
+                    if(!engine.RetryVpn && engine.LastVpnConfirmed.Year>1)
+                        hint+=" · был ответ в "+engine.LastVpnConfirmed.ToString("HH:mm:ss");
+                }
                 Line(g,hint,58,268,406,21,13.4f,Theme.Muted);
                 Line(g,"Доступ к ChatGPT",58,295,203,24,13.4f,Theme.Muted);
-                Line(g,s==null?"Проверка":!Wire.CanProbe(s)?"Не проверялся":s.OpenAi?"Доступен":s.ChatCode>0?"Ответ HTTP "+s.ChatCode:"Нет ответа",266,295,198,24,13.4f,s==null || !Wire.CanProbe(s)?Theme.Muted:s.OpenAi?Theme.Positive:Theme.Warning,false,true);
+                bool checking=s==null || slow;
+                Line(g,checking?"Проверка":!Wire.CanProbe(s)?"Не проверялся":s.OpenAi?"Доступен":s.ChatCode>0?"Ответ HTTP "+s.ChatCode:"Нет ответа",266,295,198,24,13.4f,checking || !Wire.CanProbe(s)?Theme.Muted:s.OpenAi?Theme.Positive:Theme.Warning,false,true);
                 if(Wire.HasBackup)
                     Line(g,o.Failover?"Резервный VPN  ·  "+Wire.Label(Wire.Other(o.Primary)):"Автосмена отключена",58,330,260,26,13.4f,Theme.Muted);
                 else Line(g,"Профиль  ·  "+Wire.Label(Wire.First),58,330,406,26,13.4f,Theme.Muted);

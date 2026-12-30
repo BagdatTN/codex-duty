@@ -17,12 +17,15 @@ namespace Guardian
         public bool Known, Connected, Locked, SafeConfig, Link, ServiceUp, Internet, OpenAi, Transitional;
         public string Profile="", Source="", Notice="";
         public int ChatCode, WebCode;
+        public bool TimedOut, WebSkipped;
+        public long StatusMs;
         public bool Managed { get { return Wire.Allowed(Profile); } }
         public string Country { get { return Wire.Label(Profile); } }
     }
 
     internal static class Wire
     {
+        internal const int StatusSeconds=12;
         internal const string Service="WireSockConnectService";
         const string UnknownProfile="?";
         static volatile string[] selected=new[]{"",""};
@@ -98,9 +101,9 @@ namespace Guardian
                 svc.WaitForStatus(ServiceControllerStatus.Running,TimeSpan.FromSeconds(15));
             }
         }
-        static string ReadConfig(WireStatus status)
+        static void ReadConfig(WireStatus status)
         {
-            string active="", code="";
+            string active="";
             bool enabled=false, preserve=false;
             var options=new XmlReaderSettings { DtdProcessing=DtdProcessing.Prohibit, XmlResolver=null, MaxCharactersInDocument=1048576 };
             using(var file=new FileStream(Path.Combine(Root,"wiresock.config"),FileMode.Open,FileAccess.Read,FileShare.ReadWrite|FileShare.Delete))
@@ -109,7 +112,6 @@ namespace Guardian
                     if(r.NodeType!=XmlNodeType.Element) continue;
                     switch(r.LocalName) {
                     case "ActiveConfig": active=r.ReadString(); break;
-                    case "ConnectionStatus": code=r.ReadString().Trim(); break;
                     case "EnableKillSwitch": enabled=String.Equals(r.ReadString(),"true",StringComparison.OrdinalIgnoreCase); break;
                     case "KillSwitchPreserveLock": preserve=String.Equals(r.ReadString(),"true",StringComparison.OrdinalIgnoreCase); break;
                     }
@@ -117,7 +119,6 @@ namespace Guardian
             }
             status.SafeConfig=enabled && preserve;
             status.Profile=active=="" ? "" : RecognizedProfile(active);
-            return code;
         }
         internal sealed class Result { public string Text=""; public int Code; }
         static Result Run(string args,int timeoutSeconds)
@@ -133,7 +134,8 @@ namespace Guardian
                 var stderr=process.StandardError.ReadToEndAsync();
                 if(!process.WaitForExit(timeoutSeconds*1000)) {
                     try { process.Kill(); process.WaitForExit(1500); } catch(InvalidOperationException) {}
-                    return new Result { Code=-1, Text=stdout.IsCompleted && !stdout.IsFaulted ? Decode(buffer.ToArray()) : "" };
+                    // A partial response cannot confirm the tunnel or its network lock.
+                    return new Result { Code=-1 };
                 }
                 if(!Task.WaitAll(new Task[]{stdout,stderr},1500)) return new Result {Code=-1};
                 return new Result{ Code=process.ExitCode, Text=Decode(buffer.ToArray()) };
@@ -209,16 +211,24 @@ namespace Guardian
         {
             if(!Enabled) return new WireStatus();
             var s=new WireStatus { ServiceUp=Running(), Link=PhysicalLink() };
-            string disk="";
-            try { disk=ReadConfig(s); } catch(Exception) { s.Notice="Не удалось прочитать настройки WireSock"; }
+            try { ReadConfig(s); } catch(Exception) { s.Notice="Не удалось прочитать настройки WireSock"; }
             if(!s.ServiceUp) { s.Notice="Служба WireSock остановлена"; return s; }
-            var value=Run("status",7);
-            if(value.Code==0 && Parse(value.Text,s)) { s.Source="CLI"; return s; }
-            if(value.Code==-1 && Allowed(s.Profile) && s.SafeConfig && disk=="3") {
-                // Cached configuration alone cannot prove that the tunnel or the lock is live.
-                s.Source="local"; s.Known=false;
-                s.Notice="Ожидаем локальный ответ WireSock";
-            } else { s.Source="unknown"; s.Notice="WireSock не сообщил состояние"; }
+            var timer=Stopwatch.StartNew();
+            var value=Run("status",StatusSeconds);
+            return Interpret(s,value,timer.ElapsedMilliseconds);
+        }
+        internal static WireStatus Interpret(WireStatus s,Result value,long elapsed)
+        {
+            s.StatusMs=elapsed;
+            if(value.Code==-1) {
+                s.Source="timeout"; s.TimedOut=true;
+                s.Notice="WireSock не ответил за "+Math.Max(1,(int)Math.Round(elapsed/1000.0))+" с";
+            } else if(value.Code==0 && Parse(value.Text,s)) {
+                s.Source="CLI";
+            } else {
+                s.Source="unknown";
+                s.Notice="Ответ WireSock не распознан (код "+value.Code+")";
+            }
             return s;
         }
 
@@ -244,11 +254,28 @@ namespace Guardian
         }
         public static void CheckWeb(WireStatus s)
         {
+            CheckSites(s,false,Probe);
+        }
+        internal static void CheckRoutine(WireStatus s)
+        {
+            CheckSites(s,true,Probe);
+        }
+        internal static void CheckSites(WireStatus s,bool routine,Func<string,int> probe)
+        {
             if(!CanProbe(s)) return;
             ServicePointManager.SecurityProtocol=SecurityProtocolType.Tls12;
-            var chat=Task.Run(()=>Probe("https://chatgpt.com/robots.txt"));
-            var web=Task.Run(()=>Probe("https://www.microsoft.com/"));
-            Task.WaitAll(new Task[]{chat,web},16000);
+            var chat=Task.Run(()=>probe("https://chatgpt.com/robots.txt"));
+            // A prompt successful ChatGPT response proves both checks. Start the
+            // fallback in parallel on a slow response, or straight away on errors.
+            if(routine && chat.Wait(1000) && chat.Result>=200 && chat.Result<400) {
+                s.ChatCode=chat.Result;
+                s.WebSkipped=true;
+                s.WebCode=0;
+                s.Internet=s.OpenAi=true;
+                return;
+            }
+            var web=Task.Run(()=>probe("https://www.microsoft.com/"));
+            Task.WaitAll(new Task[]{chat,web},routine?15000:16000);
             s.ChatCode=chat.Status==TaskStatus.RanToCompletion ? chat.Result : 0;
             s.WebCode=web.Status==TaskStatus.RanToCompletion ? web.Result : 0;
             s.OpenAi=s.ChatCode>=200 && s.ChatCode<400;
@@ -260,9 +287,10 @@ namespace Guardian
             if(!Allowed(target)) throw new InvalidOperationException("Неизвестный профиль VPN");
             return "connect \""+target+"\" -network-lock enabled -exit";
         }
-        public static void Connect(string target,Action<string> progress,WireStatus expected=null)
+        public static void Connect(string target,Action<string> progress,WireStatus expected=null,Func<bool> networkChanged=null)
         {
             string arguments=ConnectArguments(target);
+            if(expected!=null && networkChanged!=null && networkChanged()) throw new OperationCanceledException();
             if(expected!=null && expected.Connected) {
                 var now=Inspect();
                 CheckWeb(now);
@@ -280,6 +308,8 @@ namespace Guardian
             }
             if(before.Connected && !before.Locked)
                 throw new InvalidOperationException("Kill Switch не подтверждён. Подключение оставлено без изменений");
+            // Do not begin recovery using a stale observation. Once disconnected, finish the reconnect.
+            if(expected!=null && networkChanged!=null && networkChanged()) throw new OperationCanceledException();
             if(before.Connected) {
                 progress("Отключаем текущий туннель с сохранением Kill Switch");
                 // WireSock 3.x can return 2 even on a successful disconnect. Inspect actual state.
