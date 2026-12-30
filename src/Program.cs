@@ -12,8 +12,8 @@ using Microsoft.Win32;
 [assembly: AssemblyTitle(Guardian.Brand.Title)]
 [assembly: AssemblyProduct(Guardian.Brand.Title)]
 [assembly: AssemblyDescription("Локальный контроль ChatGPT и WireSock")]
-[assembly: AssemblyVersion("1.3.0.0")]
-[assembly: AssemblyFileVersion("1.3.0.0")]
+[assembly: AssemblyVersion("1.3.1.0")]
+[assembly: AssemblyFileVersion("1.3.1.0")]
 
 namespace Guardian
 {
@@ -63,6 +63,8 @@ namespace Guardian
             menu.Items.Add(new ToolStripSeparator());
             quit=new ToolStripMenuItem("Завершить дежурство до входа в Windows",null,(o,e)=>{Program.MarkStopped(true);ExitThread();});
             menu.Items.Add(quit);
+            Theme.Menu(menu);
+            menu.Opening+=(o,e)=>{panel.SyncTheme();menu.BackColor=Theme.Paper;menu.ForeColor=Theme.Ink;};
             icon=new NotifyIcon{ Icon=StatusIcon(1),Text=Brand.Title,ContextMenuStrip=menu,Visible=true };
             icon.MouseClick+=(o,e)=>{ if(e.Button==MouseButtons.Left) panel.Present(); };
             engine.Alert=m=>{if(!panel.Visible) icon.ShowBalloonTip(4500,Brand.Title,m,ToolTipIcon.Info);};

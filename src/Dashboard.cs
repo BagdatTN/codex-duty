@@ -2,7 +2,6 @@ using System;
 using System.Drawing;
 using System.Drawing.Drawing2D;
 using System.Windows.Forms;
-using System.Collections.Generic;
 using System.Runtime.InteropServices;
 using System.Linq;
 
@@ -11,121 +10,205 @@ namespace Guardian
     internal sealed class Dashboard : Form
     {
         readonly Engine engine;
-        readonly ActionButton[] tabs=new ActionButton[3];
-        readonly ActionButton pause,check,manual,primary,copy;
+        readonly ActionButton[] tabs=new ActionButton[3],looks=new ActionButton[3];
+        readonly ActionButton[] marks=new ActionButton[Marks.Names.Length];
+        readonly ActionButton pause,check,manual,primary,copy,quick;
         readonly Toggle chat,vpn,backup;
         readonly ListBox log;
-        string topEntry="";
-        Icon brand;
-        int currentMark=-1;
-        readonly ActionButton[] marks=new ActionButton[Marks.Names.Length];
         readonly ToolTip tip=new ToolTip();
-        int page;
-        bool syncing;
         readonly Timer clock=new Timer { Interval=1000 };
+        int page,currentMark=-1;
+        string topEntry="";
+        bool syncing;
+        Icon brand;
+        DateTime nextThemeCheck;
         [DllImport("kernel32.dll")] static extern ulong GetTickCount64();
         [DllImport("user32.dll")] static extern bool ChangeWindowMessageFilterEx(IntPtr window,uint msg,uint action,IntPtr data);
-        public Dashboard(Engine model)
+        internal Dashboard(Engine model,float previewZoom=0f)
         {
             engine=model;
-            using(var g=Graphics.FromHwnd(IntPtr.Zero)) Design.Zoom=Math.Max(1f,Math.Min(2.5f,g.DpiX/96f));
+            using(var g=Graphics.FromHwnd(IntPtr.Zero)) {
+                var area=Screen.FromPoint(Cursor.Position).WorkingArea;
+                float fit=Math.Min((area.Height-10)/552f,(area.Width-10)/488f);
+                Design.Zoom=previewZoom>0?previewZoom:Math.Max(.85f,Math.Min(fit,Math.Min(2.5f,g.DpiX/96f)));
+            }
+            Theme.Apply(Theme.Resolve(engine.Options.Look));
             AutoScaleMode=AutoScaleMode.None; Font=Design.FontOf(14);
-            Text=Brand.Title;
+            Text=Brand.Title; AccessibleName=Brand.Title;
             StartPosition=FormStartPosition.CenterScreen;
-            BackColor=Design.Paper; ForeColor=Design.Ink;
-            FormBorderStyle=FormBorderStyle.FixedSingle; MaximizeBox=false;
-            ClientSize=new Size(Design.U(480),Design.U(564));
-            DoubleBuffered=true;
-            var names=new[]{"Обзор","Журнал","Настройки"};
+            FormBorderStyle=FormBorderStyle.None; MaximizeBox=false;
+            ClientSize=new Size(Design.U(488),Design.U(552));
+            BackColor=Theme.Paper; ForeColor=Theme.Ink; DoubleBuffered=true;
+            quick=ButtonAt("Оформление",366,19,32,32,()=>SetLook(Theme.Dark?Appearance.Light:Appearance.Dark),ButtonKind.Icon);
+            var minimize=ButtonAt("Свернуть",404,19,32,32,()=>WindowState=FormWindowState.Minimized,ButtonKind.Icon,Glyph.Minimize);
+            var close=ButtonAt("Скрыть в трей",441,19,32,32,Close,ButtonKind.Icon,Glyph.Close);
+            tip.OwnerDraw=true;
+            tip.Draw+=(o,e)=>{
+                using(var b=new SolidBrush(Theme.Field)) e.Graphics.FillRectangle(b,e.Bounds);
+                using(var pen=new Pen(Theme.Edge)) e.Graphics.DrawRectangle(pen,0,0,e.Bounds.Width-1,e.Bounds.Height-1);
+                TextRenderer.DrawText(e.Graphics,e.ToolTipText,e.Font,e.Bounds,Theme.Ink,Design.Single|TextFormatFlags.HorizontalCenter);
+            };
+            tip.SetToolTip(minimize,"Свернуть"); tip.SetToolTip(close,"Скрыть в трей");
+            string[] names={"Обзор","Журнал","Настройки"};
+            int[] xs={15,114,219},ws={92,99,121};
+            Glyph[] icons={Glyph.Activity,Glyph.History,Glyph.Settings};
             for(int i=0;i<3;i++) {
                 int index=i;
-                tabs[i]=ButtonAt(names[i],20+i*148,78,i==2?144:144,34,()=>SelectPage(index));
-                tabs[i].Tab=true;
+                tabs[i]=ButtonAt(names[i],xs[i],65,ws[i],44,()=>SelectPage(index),ButtonKind.Tab,icons[i]);
             }
-            pause=ButtonAt("Пауза на 30 мин",21,507,176,37,()=>engine.Pause(engine.Options.Paused?0:30));
-            check=ButtonAt("Проверить сейчас",269,507,190,37,()=>{engine.CheckSoon(); engine.Tick(); RefreshState();});
-            check.Primary=true;
-            manual=ButtonAt("Сменить VPN",315,357,127,30,SwitchNow);
-            manual.BackColor=Color.White; manual.Small=true;
-            primary=ButtonAt("Выбрать профиль",297,353,145,32,ChangePrimary);
-            primary.BackColor=Color.White; primary.Small=true;
-            tip.SetToolTip(primary,"Приоритет меняется без прерывания текущего соединения");
-            chat=MakeToggle("Восстановление ChatGPT",146,on=>engine.Options.ChatAuto=on);
+            pause=ButtonAt("Пауза на 30 мин",24,494,164,37,()=>engine.Pause(engine.Options.Paused?0:30),ButtonKind.Outline,Glyph.Pause);
+            check=ButtonAt("Проверить сейчас",285,494,179,37,()=>{engine.CheckSoon();engine.Tick();RefreshState();},ButtonKind.Primary,Glyph.Refresh);
+            if(Wire.HasBackup) {
+                manual=ButtonAt("Сменить VPN",327,328,137,32,SwitchNow,ButtonKind.Outline,Glyph.Switch);
+                manual.Small=true;
+                primary=ButtonAt(Wire.Label(engine.Options.Primary),321,368,143,33,ChangePrimary,ButtonKind.Picker,Glyph.Chevron);
+                primary.Small=true;
+            }
+            string[] labels={"Система","Светлая","Тёмная"};
+            Glyph[] symbols={Glyph.Screen,Glyph.Sun,Glyph.Moon};
+            for(int i=0;i<3;i++) {
+                int n=i;
+                looks[i]=ButtonAt(labels[i],190+i*91,129,90,31,()=>SetLook((Appearance)n),ButtonKind.Choice,symbols[i]);
+                looks[i].AccessibleName=Theme.Names[i]; tip.SetToolTip(looks[i],Theme.Names[i]);
+            }
+            int rowHeight=SettingsRowHeight;
+            int firstToggle=180+(rowHeight-26)/2;
+            chat=MakeToggle("Запускать ChatGPT от администратора",firstToggle,on=>engine.Options.ChatAuto=on);
             if(Wire.Enabled) {
-                vpn=MakeToggle("Восстановление VPN",209,on=>engine.Options.VpnAuto=on);
-                if(Wire.HasBackup) backup=MakeToggle("Переключение на резервный VPN",272,on=>engine.Options.Failover=on);
+                vpn=MakeToggle("Восстанавливать VPN",firstToggle+rowHeight,on=>engine.Options.VpnAuto=on);
+                if(Wire.HasBackup) backup=MakeToggle("Переключать профиль",firstToggle+2*rowHeight,on=>engine.Options.Failover=on);
+                else tip.SetToolTip(vpn,Wire.Label(Wire.First));
             }
             for(int i=0;i<marks.Length;i++) {
                 int index=i;
-                var button=ButtonAt(Marks.Names[i],222+57*i,429,49,48,()=>{engine.ChooseMark(index); RefreshState();});
-                button.BackColor=Color.White; button.Mark=i;
-                tip.SetToolTip(button,Marks.Names[i]);
-                marks[i]=button;
+                var button=ButtonAt(Marks.Names[i],280+48*i,423,40,40,()=>{engine.ChooseMark(index);RefreshState();},ButtonKind.Mark);
+                button.Mark=i; tip.SetToolTip(button,Marks.Names[i]); marks[i]=button;
             }
-            log=new ListBox { Bounds=Design.R(36,181,409,294),BorderStyle=BorderStyle.None,BackColor=Color.White,
-                ForeColor=Design.Ink, Font=Design.FontOf(13.5f), DrawMode=DrawMode.OwnerDrawFixed,ItemHeight=Design.U(58),IntegralHeight=false,
-                TabStop=true, AccessibleName="Журнал дежурства" };
-            log.DrawItem+=(o,e)=>{
-                if(e.Index<0) return;
-                string item=log.Items[e.Index].ToString();
-                var b=e.Bounds;
-                using(var brush=new SolidBrush((e.State & DrawItemState.Selected)!=0?Design.Tint:Color.White))
-                    e.Graphics.FillRectangle(brush,b);
-                var label=new Rectangle(b.Left+3,b.Top+2,b.Width-8,Design.U(18));
-                using(var f=Design.FontOf(12))
-                    TextRenderer.DrawText(e.Graphics,item.Substring(0,Math.Min(15,item.Length)),f,label,Design.Muted,TextFormatFlags.NoPadding|TextFormatFlags.NoPrefix);
-                var row=new Rectangle(b.Left+3,b.Top+Design.U(20),b.Width-8,Design.U(36));
-                TextRenderer.DrawText(e.Graphics,item.Length>15?item.Substring(15).Trim():item,log.Font,row,Design.Ink,
-                    TextFormatFlags.NoPadding|TextFormatFlags.WordBreak|TextFormatFlags.NoPrefix|TextFormatFlags.EndEllipsis);
-            };
+            log=new ListBox { Bounds=Design.R(22,172,444,290),BorderStyle=BorderStyle.None,
+                BackColor=Theme.Paper,ForeColor=Theme.Ink,Font=Design.FontOf(13.5f),
+                DrawMode=DrawMode.OwnerDrawFixed,ItemHeight=Design.U(57),IntegralHeight=false,
+                TabStop=true,AccessibleName="Журнал дежурства" };
+            log.HandleCreated+=(o,e)=>Theme.Scrollbar(log);
+            log.DrawItem+=DrawEntry;
             Controls.Add(log);
-            copy=ButtonAt("Скопировать",314,140,128,29,()=>{try{if(engine.Log.Lines.Count>0) Clipboard.SetText(String.Join(Environment.NewLine,engine.Log.Lines)); copy.Text="Скопировано";}catch(ExternalException){copy.Text="Повторить";}});
-            copy.BackColor=Color.White; copy.Small=true;
+            copy=ButtonAt("Скопировать",332,125,132,32,CopyLog,ButtonKind.Outline,Glyph.Copy);
+            copy.Small=true;
+            ApplyTheme();
             SelectPage(0);
-            clock.Tick+=(o,e)=>{ if(Visible) RefreshState(); };
+            clock.Tick+=(o,e)=>{if(Visible && WindowState!=FormWindowState.Minimized) RefreshState();};
             clock.Start();
+        }
+        void CopyLog()
+        {
+            try {
+                if(engine.Log.Lines.Count>0) Clipboard.SetText(String.Join(Environment.NewLine,engine.Log.Lines));
+                copy.Text="Скопировано"; copy.Symbol=Glyph.Check;
+            } catch(ExternalException) { copy.Text="Повторить"; }
+        }
+        void DrawEntry(object sender,DrawItemEventArgs e)
+        {
+            if(e.Index<0 || e.Index>=log.Items.Count) return;
+            string item=log.Items[e.Index].ToString();
+            var b=e.Bounds;var g=e.Graphics;
+            g.SmoothingMode=SmoothingMode.AntiAlias;
+            bool selected=(e.State&DrawItemState.Selected)!=0;
+            using(var brush=new SolidBrush(Theme.Paper)) g.FillRectangle(brush,b);
+            if(selected) Design.Round(g,Rectangle.Inflate(b,0,-1),Theme.Hover,Design.U(7));
+            string stamp=item.Substring(0,Math.Min(15,item.Length)).Trim();
+            string message=item.Length>15?item.Substring(15).Trim():item;
+            var date=stamp.Length>=5?stamp.Substring(0,5):"";
+            var time=stamp.Length>=15?stamp.Substring(7,8):stamp;
+            int x=b.Left+Design.U(4),y=b.Top;
+            using(var f=Design.FontOf(12.5f)) {
+                TextRenderer.DrawText(g,time,f,new Rectangle(x,y+Design.U(9),Design.U(68),Design.U(19)),Theme.Ink,Design.Single);
+                TextRenderer.DrawText(g,date,f,new Rectangle(x,y+Design.U(28),Design.U(68),Design.U(18)),Theme.Quiet,Design.Single);
+            }
+            var row=new Rectangle(x+Design.U(89),y+Design.U(6),b.Width-Design.U(103),Design.U(45));
+            bool alert=message.StartsWith("Сбой") || message.StartsWith("Ошибка") || message.Contains("не удалось") || message.Contains("нет интернета");
+            Color dot=alert?Theme.Warning:message.Contains("работает") || message.Contains("доступен") || message.Contains("на пост")?Theme.Good:Theme.Quiet;
+            int cx=x+Design.U(73),cy=y+b.Height/2,r=Design.U(3);
+            using(var pen=new Pen(Theme.Edge)) {
+                if(e.Index>0) g.DrawLine(pen,cx,y,cx,cy-Design.U(7));
+                if(e.Index+1<log.Items.Count) g.DrawLine(pen,cx,cy+Design.U(7),cx,b.Bottom);
+            }
+            using(var brush=new SolidBrush(dot)) g.FillEllipse(brush,cx-r,cy-r,2*r,2*r);
+            TextRenderer.DrawText(g,message,log.Font,row,alert?Theme.Warning:Theme.Ink,TextFormatFlags.NoPrefix|
+                TextFormatFlags.NoPadding|TextFormatFlags.WordBreak|TextFormatFlags.VerticalCenter|TextFormatFlags.EndEllipsis);
+        }
+        ActionButton ButtonAt(string label,int x,int y,int w,int h,Action action,ButtonKind kind,Glyph glyph=Glyph.None)
+        {
+            var button=new ActionButton(label,Design.R(x,y,w,h),action){Kind=kind,Symbol=glyph,BackColor=Theme.Paper};
+            Controls.Add(button); return button;
         }
         Toggle MakeToggle(string name,int y,Action<bool> apply)
         {
-            var control=new Toggle(name,396,y,on=>{
+            var control=new Toggle(name,425,y,on=>{
                 if(syncing) return;
                 apply(on); engine.Configure(name+(on?" включено":" выключено")); RefreshState();
             });
             Controls.Add(control); return control;
         }
-        ActionButton ButtonAt(string label,int x,int y,int w,int h,Action action)
-        {
-            var button=new ActionButton(label,Design.R(x,y,w,h),action) {BackColor=Design.Paper};
-            Controls.Add(button); return button;
-        }
         internal void SelectPage(int n)
         {
             page=n;
-            for(int i=0;i<3;i++) {tabs[i].Selected=n==i; tabs[i].Invalidate();}
+            for(int i=0;i<3;i++) {
+                tabs[i].Selected=n==i;
+                tabs[i].AccessibleDescription=n==i?"Текущая вкладка":"";
+                tabs[i].Invalidate(); looks[i].Visible=n==2;
+            }
             chat.Visible=n==2;
             if(vpn!=null) vpn.Visible=n==2;
-            if(backup!=null) backup.Visible=n==2 && Wire.HasBackup;
-            primary.Visible=n==2 && Wire.Enabled && Wire.HasBackup;
+            if(backup!=null) backup.Visible=primary.Visible=n==2;
             foreach(var button in marks) button.Visible=n==2;
-            manual.Visible=n==0 && Wire.HasBackup;
+            if(manual!=null) manual.Visible=n==0;
             log.Visible=copy.Visible=n==1;
-            copy.Text="Скопировать";
+            copy.Text="Скопировать"; copy.Symbol=Glyph.Copy;
             RefreshState();
+        }
+        internal void SetLook(Appearance value)
+        {
+            engine.ChooseAppearance(value);
+            ApplyTheme();
+        }
+        internal void SyncTheme()
+        {
+            if(engine.Options.Look!=Appearance.System) return;
+            if(Theme.Resolve(Appearance.System)==Theme.Dark) return;
+            ApplyTheme();
+        }
+        void ApplyTheme()
+        {
+            Theme.Apply(Theme.Resolve(engine.Options.Look));
+            BackColor=Theme.Paper; ForeColor=Theme.Ink;
+            foreach(Control child in Controls) {
+                child.ForeColor=Theme.Ink; child.BackColor=Theme.Paper;
+            }
+            if(IsHandleCreated) Theme.Window(Handle);
+            Theme.Scrollbar(log);
+            quick.Symbol=Theme.Dark?Glyph.Sun:Glyph.Moon;
+            quick.AccessibleName=Theme.Dark?"Включить светлую тему":"Включить тёмную тему";
+            tip.SetToolTip(quick,quick.AccessibleName);
+            for(int i=0;i<looks.Length;i++) {
+                looks[i].Selected=i==(int)engine.Options.Look;
+                looks[i].AccessibleDescription=looks[i].Selected?"Выбрано":"";
+                looks[i].BackColor=Theme.Field;
+            }
+            nextThemeCheck=DateTime.UtcNow.AddSeconds(3);
+            Invalidate(true);
         }
         void ChangePrimary()
         {
             var popup=new ContextMenuStrip();
             foreach(var value in new[]{Wire.First,Wire.Second}) {
-                if(String.IsNullOrEmpty(value)) continue;
                 string choice=value;
-                var entry=new ToolStripMenuItem(Wire.Label(choice)) {Checked=choice==engine.Options.Primary};
+                var entry=new ToolStripMenuItem((choice==engine.Options.Primary?"✓   ":"      ")+Wire.Label(choice));
                 entry.Click+=(o,e)=>{
                     engine.Options.SecondFirst=choice==Wire.Second;
-                    engine.Configure("Основной профиль · "+Wire.Label(engine.Options.Primary));
-                    RefreshState();
+                    engine.Configure("Основной профиль · "+Wire.Label(engine.Options.Primary)); RefreshState();
                 };
                 popup.Items.Add(entry);
             }
+            Theme.Menu(popup);
             popup.Closed+=(o,e)=>popup.Dispose();
             popup.Show(primary,new Point(0,primary.Height));
         }
@@ -134,13 +217,12 @@ namespace Guardian
             if(!Wire.HasBackup || engine.VpnBusy || engine.Vpn==null) return;
             var s=engine.Vpn;
             string target=s.Connected?Wire.Other(s.Profile):engine.Options.Primary;
-            if(MessageBox.Show(this,"Подключить профиль «"+Wire.Label(target)+"»?"+Environment.NewLine+Environment.NewLine+
-                "Связь может прерваться. Если VPN не подключится, откройте WireSock и проверьте соединение.",
-                "Смена VPN", MessageBoxButtons.YesNo, MessageBoxIcon.Question,MessageBoxDefaultButton.Button2)==DialogResult.Yes)
-                engine.Manual(target);
+            using(var prompt=new SwitchPrompt(Wire.Label(target)))
+                if(prompt.ShowDialog(this)==DialogResult.Yes) engine.Manual(target);
         }
         internal void RefreshState()
         {
+            if(DateTime.UtcNow>=nextThemeCheck) { nextThemeCheck=DateTime.UtcNow.AddSeconds(3); SyncTheme(); }
             var o=engine.Options;
             if(currentMark!=o.Mark) {
                 currentMark=o.Mark;
@@ -151,39 +233,42 @@ namespace Guardian
             }
             syncing=true;
             chat.Checked=o.ChatAuto;
-            if(vpn!=null) vpn.Checked=o.VpnAuto;
-            if(backup!=null) backup.Checked=o.Failover;
-            if(vpn!=null) vpn.Enabled=primary.Enabled=!engine.Switching;
-            if(backup!=null) backup.Enabled=o.VpnAuto && !engine.Switching;
-            syncing=false;
-            if(primary!=null) {
-                primary.Text=Wire.Label(o.Primary)+"  ▾";
+            if(vpn!=null) { vpn.Checked=o.VpnAuto; vpn.Enabled=!engine.Switching; }
+            if(backup!=null) {
+                backup.Checked=o.Failover;
+                backup.Enabled=o.VpnAuto && !engine.Switching;
+                primary.Enabled=!engine.Switching;
+                primary.Text=Wire.Label(o.Primary);
                 tip.SetToolTip(primary,Wire.Label(o.Primary)+" · нажмите, чтобы изменить приоритет");
             }
+            syncing=false;
             pause.Text=o.Paused?"Возобновить":"Пауза на 30 мин";
+            pause.Symbol=o.Paused?Glyph.Resume:Glyph.Pause;
             pause.Enabled=!engine.Switching;
             check.Enabled=!engine.ChatBusy && !engine.VpnBusy;
             check.Text=check.Enabled?"Проверить сейчас":"Проверяем…";
             var s=engine.Vpn;
-            if(Wire.Enabled && manual!=null) {
-                manual.Enabled=Wire.HasBackup && !engine.VpnBusy && s!=null && s.Known && s.SafeConfig && s.Link && (s.Managed || String.IsNullOrEmpty(s.Profile));
-                manual.Text=engine.Switching?"Подключаем…":s!=null && s.Connected ? "Сменить VPN" : "Подключить";
-                string profile=s!=null && !String.IsNullOrEmpty(s.Profile)?Wire.Label(s.Profile):Wire.Label(o.Primary);
-                tip.SetToolTip(manual,Wire.HasBackup?profile+" · переключение временно прерывает VPN":"Подключённый профиль VPN");
-                tip.SetToolTip(tabs[0],String.IsNullOrEmpty(s==null?"":s.Profile)?"Контроль VPN WireSock":Wire.Label(s.Profile));
+            if(Wire.Enabled) {
+                var current=s!=null && !String.IsNullOrEmpty(s.Profile)?Wire.Label(s.Profile):Wire.Label(o.Primary);
+                tip.SetToolTip(tabs[0],current);
+                if(manual!=null) {
+                    manual.Enabled=!engine.VpnBusy && s!=null && s.Known && s.SafeConfig && s.Link && (s.Managed || String.IsNullOrEmpty(s.Profile));
+                    manual.Text=engine.Switching?"Подключаем…":s!=null && s.Connected ? "Сменить VPN" : "Подключить";
+                    tip.SetToolTip(manual,current+" · переключение временно прерывает VPN");
+                }
             }
             if(page==1) {
                 string head=engine.Log.Lines.FirstOrDefault();
                 if(topEntry!=head || log.Items.Count!=engine.Log.Lines.Count) {
                     topEntry=head; log.BeginUpdate(); log.Items.Clear(); log.Items.AddRange(engine.Log.Lines.ToArray());
-                    log.TopIndex=0; log.EndUpdate(); copy.Text="Скопировать";
+                    log.TopIndex=0; log.EndUpdate(); copy.Text="Скопировать";copy.Symbol=Glyph.Copy;
                 }
             }
             Invalidate();
         }
         internal void Present()
         {
-            RefreshState();
+            SyncTheme(); RefreshState();
             if(!Visible) Show();
             if(WindowState==FormWindowState.Minimized) WindowState=FormWindowState.Normal;
             Activate(); BringToFront();
@@ -193,16 +278,39 @@ namespace Guardian
             if(span.TotalMinutes<1) return "меньше минуты";
             return (span.Days>0?span.Days+" д ":"")+(span.TotalHours>=1?span.Hours+" ч ":"")+span.Minutes+" мин";
         }
+        protected override CreateParams CreateParams
+        {
+            get {
+                var p=base.CreateParams;
+                p.ClassStyle|=0x00020000; // Drop shadow for the custom caption.
+                return p;
+            }
+        }
         protected override void OnHandleCreated(EventArgs e)
         {
             base.OnHandleCreated(e);
-            // The one whitelisted message can only show this window; its parameters are ignored.
+            Theme.Window(Handle);
             if(Program.ShowMessage!=0) ChangeWindowMessageFilterEx(Handle,Program.ShowMessage,1,IntPtr.Zero);
         }
         protected override void WndProc(ref Message m)
         {
             if(Program.ShowMessage!=0 && m.Msg==Program.ShowMessage) { BeginInvoke(new Action(Present)); return; }
             base.WndProc(ref m);
+            if(m.Msg==0x84 && m.Result==(IntPtr)1) {
+                // Keep native dragging on the non-interactive part of the header.
+                long p=m.LParam.ToInt64();
+                Point pt=PointToClient(new Point(unchecked((short)p),unchecked((short)(p>>16))));
+                if(pt.Y<Design.U(64) && GetChildAtPoint(pt)==null) m.Result=(IntPtr)2;
+            }
+            if(m.Msg==0x1a && !IsDisposed && IsHandleCreated && quick!=null) nextThemeCheck=DateTime.MinValue;
+        }
+        protected override bool ProcessCmdKey(ref Message msg,Keys key)
+        {
+            if(key==(Keys.Control|Keys.Tab) || key==(Keys.Control|Keys.Shift|Keys.Tab)) {
+                SelectPage((page+(((key&Keys.Shift)!=0)?2:1))%3); tabs[page].Focus(); return true;
+            }
+            if(key==Keys.Escape){Hide();return true;}
+            return base.ProcessCmdKey(ref msg,key);
         }
         protected override void OnFormClosing(FormClosingEventArgs e)
         {
@@ -214,134 +322,173 @@ namespace Guardian
             if(disposing) { clock.Dispose(); tip.Dispose(); if(brand!=null) brand.Dispose(); }
             base.Dispose(disposing);
         }
-        void Line(Graphics g,string text,int x,int y,int w,int h,float size,Color color,bool bold=false,bool right=false)
-        { Design.Text(g,text,x,y,w,h,size,color,bold,right); }
-        void Card(Graphics g,int y,int h) { Design.Round(g,Design.R(20,y,440,h),Color.White,Design.U(14),Design.Line); }
-        void Badge(Graphics g,string text,int y,bool good)
+        static void Line(Graphics g,string text,int x,int y,int w,int h,float size,Color color,bool strong=false,bool right=false)
+        { Design.Text(g,text,x,y,w,h,size,color,strong,right); }
+        static void Heading(Graphics g,string text,Glyph symbol,int y)
         {
-            int w;
-            using(var f=Design.FontOf(12.5f,true)) w=(int)Math.Ceiling(TextRenderer.MeasureText(g,text,f,new Size(Int32.MaxValue,Int32.MaxValue),TextFormatFlags.NoPadding).Width/Design.Zoom)+24;
-            w=Math.Min(w,158);
-            Design.Round(g,Design.R(442-w,y,w,26),good?Design.Mint:Design.Honey,Design.U(13));
-            Line(g,text,454-w,y,w-21,25,12.5f,good?Design.Green:Design.Gold,true);
+            Design.Icon(g,symbol,24,y+2,21,Theme.Ink);
+            Line(g,text,58,y,223,25,15.5f,Theme.Title,true);
+        }
+        static void StateLabel(Graphics g,string text,int y,Color color)
+        {
+            int width;
+            using(var f=Design.FontOf(13.5f,true)) width=(int)Math.Ceiling(Design.WidthOf(g,text,f)/Design.Zoom)+2;
+            width=Math.Min(width,163);
+            Line(g,text,464-width,y,width,25,13.5f,Theme.Ink,true,true);
+            Design.Dot(g,451-width,y+9,7,color);
         }
         protected override void OnPaint(PaintEventArgs e)
         {
             base.OnPaint(e);
-            var g=e.Graphics; g.SmoothingMode=SmoothingMode.AntiAlias;
-            var o=engine.Options; var a=engine.App; var s=engine.Vpn;
+            var g=e.Graphics;g.SmoothingMode=SmoothingMode.AntiAlias;
+            var o=engine.Options;var a=engine.App;var s=engine.Vpn;
             bool waiting=a==null || (Wire.Enabled && s==null);
-            bool vpnHealthy=!Wire.Enabled || s!=null && s.Connected && s.OpenAi && s.Locked && s.SafeConfig && s.Managed;
-            bool healthy=!waiting && a.Alive && !a.Unknown && a.Admin && a.Packaged && vpnHealthy;
+            bool healthy=!waiting && a.Alive && !a.Unknown && a.Admin && a.Packaged &&
+                (!Wire.Enabled || (s.Known && s.Connected && s.OpenAi && s.Locked && s.SafeConfig && s.Managed));
             bool partial=!o.ChatAuto || (Wire.Enabled && !o.VpnAuto);
-            string caption=o.Paused ? Brand.Paused+" до "+o.PauseUntil.ToLocalTime().ToString("HH:mm") : engine.Switching?"Подключение VPN":
-                engine.Updating?"Обновление ChatGPT":waiting?Wire.Enabled?"Проверяю подключение":"Проверяю Codex": !healthy?"Требуется внимание":partial?"Часть функций отключена":Brand.Healthy;
-            Color color=o.Paused || partial || engine.Switching?Design.Gold:waiting||engine.Updating?Design.Blue:healthy?Design.Green:Design.Gold;
-            Marks.Draw(g,Design.U(19),Design.U(18),Design.U(43),o.Mark,null);
-            Line(g,Brand.Title,70,13,276,31,21f,Design.Ink,true);
-            Design.Dot(g,71,51,7,color);
-            Line(g,caption,85,43,260,22,13,color,true);
-            DateTime stamp=!Wire.Enabled?engine.ChatAt:engine.ChatAt<engine.VpnAt?engine.ChatAt:engine.VpnAt;
-            if(stamp.Year>1) {
-                Line(g,"Проверено",348,17,110,21,12.5f,Design.Muted,false,true);
-                Line(g,stamp.ToString("HH:mm:ss"),344,37,114,25,15,Design.Ink,true,true);
-            }
-            if(page==0) {
-                Card(g,128,118);
-                Design.Symbol(g,37,144,false);
-                Line(g,"ChatGPT / Codex",85,141,203,26,16.3f,Design.Ink,true);
-                string chatDetail=a==null?"Проверяем процесс":a.Description;
-                if(!o.ChatAuto) chatDetail="Автозапуск выключен";
-                else if(engine.Store.Installing) chatDetail="Ждём завершения установки в Windows";
-                else if(engine.Updating && !o.Paused) chatDetail="Даём ChatGPT запуститься · "+Math.Max(0,(int)Math.Ceiling((engine.Store.ReadyAt-DateTime.UtcNow).TotalSeconds))+" с";
-                else if(engine.ChatNote!="") chatDetail=engine.ChatNote;
-                Line(g,chatDetail,85,166,350,21,13.2f,Design.Muted);
-                bool up=a!=null && a.Alive && !a.Unknown;
-                Badge(g,engine.Updating?(engine.Store.Installing?"Установка":"Ожидание"):a==null?"Проверка":up?"Работает":"Нет процесса",145,up && a.Admin && a.Packaged && !engine.Updating);
-                Design.Rule(g,38,199,442);
-                Line(g,engine.Updating?"По журналу Windows":up && a.Started.Year>1?"В работе "+Duration(DateTime.Now-a.Started):"Проверка каждые 30 с",38,206,228,29,13,Design.Muted);
-                Line(g,"Восстановлений  "+engine.Recoveries,257,206,185,29,13,Design.Ink,false,true);
+            string caption=o.Paused?Brand.Paused+" до "+o.PauseUntil.ToLocalTime().ToString("HH:mm"):engine.Switching?"Смена VPN":
+                engine.Updating?"Обновление ChatGPT":waiting?"Проверяем":!healthy?"Требуется внимание":partial?"Часть функций отключена":Brand.Healthy;
+            Color color=o.Paused || partial || engine.Switching?Theme.Warning:waiting||engine.Updating?Theme.Accent:healthy?Theme.Good:Theme.Warning;
+            Marks.Draw(g,Design.U(22),Design.U(17),Design.U(39),o.Mark,null);
+            Line(g,Brand.Title,72,12,280,26,18,Theme.Title,true);
+            Design.Dot(g,73,45,7,color);
+            DateTime stamp=!Wire.Enabled || engine.ChatAt<engine.VpnAt?engine.ChatAt:engine.VpnAt;
+            string suffix=stamp.Year>1?"   ·   Проверено в "+stamp.ToString("HH:mm:ss"):"";
+            using(var f=Design.FontOf(12.6f))
+                if(Design.WidthOf(g,caption+suffix,f)>Design.U(275) && stamp.Year>1) suffix="   ·   "+stamp.ToString("HH:mm:ss");
+            Line(g,caption+suffix,87,37,275,21,12.6f,Theme.Muted);
+            Design.Rule(g,0,109,488);
+            if(page==0) Overview(g);
+            else if(page==1) Line(g,"События",24,127,245,28,16,Theme.Title,true);
+            else SettingsPage(g);
+            Design.Rule(g,0,474,488);
+            Design.Round(g,ClientRectangle,Color.Transparent,Design.U(8),Theme.Edge);
+        }
+        void Overview(Graphics g)
+        {
+            var o=engine.Options;var a=engine.App;var s=engine.Vpn;
+            Heading(g,"ChatGPT / Codex",Glyph.Terminal,128);
+            string detail=a==null?"Проверяем процесс":a.Description;
+            if(!o.ChatAuto) detail="Автозапуск выключен";
+            else if(engine.Store.Installing) detail="Ждём завершения установки в Windows";
+            else if(engine.Updating && !o.Paused) detail="Ждём запуска ChatGPT ещё "+Math.Max(0,(int)Math.Ceiling((engine.Store.ReadyAt-DateTime.UtcNow).TotalSeconds))+" с";
+            else if(engine.ChatNote!="") detail=engine.ChatNote;
+            Line(g,detail,58,155,406,21,13.4f,Theme.Muted);
+            bool up=a!=null && a.Alive && !a.Unknown;
+            string state=engine.Updating?(engine.Store.Installing?"Установка":"Ожидание"):a==null?"Проверка":a.Unknown?"Нет данных":up?"Работает":"Нет процесса";
+            StateLabel(g,state,128,engine.Updating || a==null?Theme.Accent:up && a.Admin && a.Packaged?Theme.Good:Theme.Warning);
+            Line(g,engine.Updating?"По журналу Windows":up && a.Started.Year>1?"В работе  "+Duration(DateTime.Now-a.Started):"Проверка каждые 30 с",58,181,230,24,13.4f,Theme.Muted);
+            Line(g,"Восстановлений  "+engine.Recoveries,285,181,179,24,13.4f,Theme.Muted,false,true);
+            Design.Rule(g,24,222,464);
 
-                if(Wire.Enabled) {
-                Card(g,258,147); Design.Symbol(g,37,274,true);
-                Line(g,"WireSock VPN",85,270,190,27,16.3f,Design.Ink,true);
-                bool connected=s!=null && s.Connected && s.Internet && s.Known;
-                string vpnBadge=engine.Switching?"Подключение":s==null?"Проверка":!s.Link?"Нет сети":!s.Known?"Нет данных":!s.Connected?"Отключён":!s.Internet?"Нет интернета":Wire.Label(s.Profile);
-                Badge(g,vpnBadge,275,connected && !engine.Switching);
+            if(Wire.Enabled) {
+                Heading(g,"WireSock VPN",Glyph.Globe,241);
+                bool connected=s!=null && s.Connected && s.Internet && s.Known && s.SafeConfig && s.Locked && s.Managed;
+                string vpnState=engine.Switching?"Смена VPN":s==null?"Проверка":!s.Link?"Нет сети":!s.Known?"Нет данных":!s.Connected?"Отключён":!s.Internet?"Нет интернета":s.Country;
+                StateLabel(g,vpnState,241,engine.Switching || s==null?Theme.Accent:connected?Theme.Good:Theme.Warning);
                 string hint=!o.VpnAuto?"Восстановление выключено":engine.VpnNote!=""?engine.VpnNote:s==null?"Проверяем соединение":
-                   (s.Locked?"Kill Switch включён":"Блокировка не подтверждена")+(Wire.HasBackup && s.Managed?"  ·  "+(s.Profile==o.Primary?"Основной профиль":"Резервный профиль"):"");
-                Line(g,hint,85,296,355,21,13,Design.Muted);
-                Line(g,"Доступ к ChatGPT",38,320,192,25,13.5f,Design.Muted);
-                Line(g,s==null?"Проверка":!Wire.CanProbe(s)?"Не проверялся":s.OpenAi?"Доступен":s.ChatCode>0?"Ответ HTTP "+s.ChatCode:"Нет ответа",235,320,207,25,13.5f,s!=null && s.OpenAi?Design.Green:Design.Gold,true,true);
-                Design.Rule(g,38,350,442);
-                if(Wire.HasBackup) {
-                    string other=Wire.Other(o.Primary);
-                    Line(g,o.Failover?"Резервный VPN  ·  "+Wire.Label(other):"Автосмена отключена",38,358,270,28,13,Design.Muted);
-                } else Line(g,"Профиль  ·  "+Wire.Label(Wire.First),38,358,300,28,13,Design.Muted);
-                } else {
-                    Card(g,258,147); Design.Symbol(g,37,274,false);
-                    Line(g,"Обновления Codex",85,270,260,27,16.3f,Design.Ink,true);
-                    Line(g,"Microsoft Store",85,296,355,21,13,Design.Muted);
-                    Line(g,"Проверка запуска",38,321,180,24,13.5f,Design.Muted);
-                    Line(g,engine.Store.Unavailable?"Журнал недоступен":"Через минуту",197,321,245,24,13.5f,engine.Store.Unavailable?Design.Gold:Design.Green,true,true);
-                    Design.Rule(g,38,350,442);
-                    Line(g,engine.Store.Unavailable?"Ждём 2 минуты после закрытия":"Локальная проверка по журналу Windows",38,358,390,28,13,Design.Muted);
-                }
-                Card(g,417,73);
-                var power=SystemInformation.PowerStatus;
-                string source=power.PowerLineStatus==PowerLineStatus.Online?"От сети":power.PowerLineStatus==PowerLineStatus.Offline?"От батареи":"Питание";
-                if(power.BatteryLifePercent>=0 && power.BatteryLifePercent<=1) source+="  ·  "+Math.Round(power.BatteryLifePercent*100)+"%";
-                Line(g,"Компьютер",38,427,200,25,15,Design.Ink,true);
-                Line(g,engine.IsPreview?"От сети":source,242,427,200,25,13.5f,Design.Ink,false,true);
-                Line(g,"С последней загрузки",38,453,200,24,13.3f,Design.Muted);
-                Line(g,engine.IsPreview?"5 ч 12 мин":Duration(TimeSpan.FromMilliseconds(GetTickCount64())),239,453,203,24,13.3f,Design.Muted,false,true);
-            } else if(page==1) {
-                Card(g,128,362);
-                Line(g,"События",37,139,220,32,16,Design.Ink,true);
+                    (s.Locked?"Kill Switch включён":"Блокировка не подтверждена")+(Wire.HasBackup && s.Managed?"  ·  "+(s.Profile==o.Primary?"Основной профиль":"Резервный профиль"):"");
+                Line(g,hint,58,268,406,21,13.4f,Theme.Muted);
+                Line(g,"Доступ к ChatGPT",58,295,203,24,13.4f,Theme.Muted);
+                Line(g,s==null?"Проверка":!Wire.CanProbe(s)?"Не проверялся":s.OpenAi?"Доступен":s.ChatCode>0?"Ответ HTTP "+s.ChatCode:"Нет ответа",266,295,198,24,13.4f,s==null || !Wire.CanProbe(s)?Theme.Muted:s.OpenAi?Theme.Positive:Theme.Warning,false,true);
+                if(Wire.HasBackup)
+                    Line(g,o.Failover?"Резервный VPN  ·  "+Wire.Label(Wire.Other(o.Primary)):"Автосмена отключена",58,330,260,26,13.4f,Theme.Muted);
+                else Line(g,"Профиль  ·  "+Wire.Label(Wire.First),58,330,406,26,13.4f,Theme.Muted);
             } else {
-                int rows=Wire.Enabled?(Wire.HasBackup?3:2):1;
-                int settingsHeight=rows==3?194:rows==2?143:83;
-                Card(g,128,settingsHeight);
-                string[] titles=Wire.Enabled?(Wire.HasBackup?
-                    new[]{"Запускать ChatGPT от администратора","Восстанавливать VPN","Переключать профиль при сбое"}:
-                    new[]{"Запускать ChatGPT от администратора","Восстанавливать VPN"}):
-                    new[]{"Запускать ChatGPT от администратора"};
-                string[] notes=Wire.Enabled?(Wire.HasBackup?
-                    new[]{"После обновления ждать 1 минуту","После двух минут без связи","Если основной профиль недоступен"}:
-                    new[]{"После обновления ждать 1 минуту","Восстанавливать подключение WireSock"}):
-                    new[]{"После обновления ждать 1 минуту"};
-                int[] ys=rows==3?new[]{135,198,261}:rows==2?new[]{145,208}:new[]{151};
-                for(int i=0;i<rows;i++) {
-                    int y=ys[i];
-                    Line(g,titles[i],38,y,344,26,15,Design.Ink,true);
-                    Line(g,notes[i],38,y+24,353,20,13,Design.Muted);
-                    if(i<rows-1) Design.Rule(g,38,y+55,442);
-                }
-                int nextY=Wire.Enabled?128+settingsHeight+12:334;
-                if(!Wire.Enabled) {
-                    Card(g,225,91);
-                    Line(g,"При обновлении Codex",38,238,344,24,15,Design.Ink,true);
-                    Line(g,"Через минуту запустим Codex, если он",38,264,380,21,13,Design.Muted);
-                    Line(g,"не открылся самостоятельно.",38,285,380,21,13,Design.Muted);
-                }
-                if(Wire.Enabled) {
-                    int profileHeight=Wire.HasBackup?70:68;
-                    Card(g,nextY,profileHeight);
-                    Line(g,Wire.HasBackup?"Основной профиль VPN":"Профиль WireSock",38,nextY+10,240,24,15,Design.Ink,true);
-                    if(Wire.HasBackup) {
-                        string other=Wire.Other(o.Primary);
-                        Line(g,"Резерв · "+Wire.Label(other),38,nextY+36,248,22,13,Design.Muted);
-                        tip.SetToolTip(primary,Wire.Label(o.Primary)+" · нажмите, чтобы изменить приоритет");
-                    } else {
-                        Line(g,Wire.Label(Wire.First),38,nextY+36,390,22,13,Design.Muted);
-                        tip.SetToolTip(vpn,"Проверяется только настроенный профиль WireSock");
-                    }
-                    nextY+=profileHeight+12;
-                }
-                Card(g,Math.Min(nextY,416),Math.Max(74,488-Math.Min(nextY,416)));
-                Line(g,"Значок в трее",38,Math.Min(nextY,416)+12,180,24,15,Design.Ink,true);
-                Line(g,Marks.Names[o.Mark],38,Math.Min(nextY,416)+37,170,22,13,Design.Muted);
+                Heading(g,"Обновления Codex",Glyph.History,241);
+                Line(g,"Microsoft Store",58,268,406,21,13.4f,Theme.Muted);
+                Line(g,"Проверка запуска",58,295,202,24,13.4f,Theme.Muted);
+                Line(g,engine.Store.Unavailable?"Журнал недоступен":"Через минуту",260,295,204,24,13.4f,engine.Store.Unavailable?Theme.Warning:Theme.Ink,false,true);
+                Line(g,engine.Store.Unavailable?"Ждём 2 минуты после закрытия":"Локальная проверка по журналу Windows",58,330,406,26,13.4f,Theme.Muted);
             }
+            Design.Rule(g,24,378,464);
+
+            Heading(g,"Компьютер",Glyph.Screen,396);
+            string source="От сети";
+            if(!engine.IsPreview) {
+                var power=SystemInformation.PowerStatus;
+                source=power.PowerLineStatus==PowerLineStatus.Online?"От сети":power.PowerLineStatus==PowerLineStatus.Offline?"От батареи":"Питание";
+                if(power.BatteryLifePercent>=0 && power.BatteryLifePercent<=1) source+="  ·  "+Math.Round(power.BatteryLifePercent*100)+"%";
+            }
+            Line(g,source,255,396,209,25,13.4f,Theme.Ink,false,true);
+            Line(g,"С последней загрузки",58,425,225,24,13.4f,Theme.Muted);
+            Line(g,engine.IsPreview?"5 ч 12 мин":Duration(TimeSpan.FromMilliseconds(GetTickCount64())),282,425,182,24,13.4f,Theme.Muted,false,true);
+        }
+        static int SettingsRowHeight { get { return Wire.HasBackup?58:Wire.Enabled?77:96; } }
+        void SettingsPage(Graphics g)
+        {
+            var o=engine.Options;
+            Line(g,"Оформление",24,121,160,24,14.4f,Theme.Title,true);
+            Line(g,o.Look==Appearance.System?"Как в Windows":Theme.Names[(int)o.Look]+" тема",24,145,160,21,12.8f,Theme.Muted);
+            Design.Round(g,Design.R(187,126,278,37),Theme.Field,Design.U(9));
+            Design.Rule(g,24,180,464);
+            string[] titles={"Запускать ChatGPT от администратора","Восстанавливать VPN","Переключать профиль при сбое"};
+            string[] notes={"Через минуту после обновления","После двух минут без связи","Если повторное подключение не помогло"};
+            int rows=Wire.HasBackup?3:Wire.Enabled?2:1;
+            for(int i=0;i<rows;i++){
+                int y=180+i*SettingsRowHeight+(SettingsRowHeight-42)/2;
+                Line(g,titles[i],24,y,389,23,14.2f,Theme.Ink,true);
+                Line(g,notes[i],24,y+22,391,20,12.8f,Theme.Muted);
+                Design.Rule(g,24,180+(i+1)*SettingsRowHeight,464);
+            }
+            if(Wire.HasBackup) {
+                Line(g,"Основной VPN",24,362,271,23,14.2f,Theme.Ink,true);
+                Line(g,"Резервный профиль  ·  "+Wire.Label(Wire.Other(o.Primary)),24,384,284,20,12.8f,Theme.Muted);
+            } else if(Wire.Enabled) {
+                Line(g,"Профиль WireSock",24,352,440,23,14.2f,Theme.Ink,true);
+                Line(g,Wire.Label(Wire.First),24,374,440,20,12.8f,Theme.Muted);
+            } else {
+                Line(g,"При обновлении Codex",24,310,440,24,14.2f,Theme.Ink,true);
+                Line(g,"Через минуту запустим Codex, если он",24,337,440,21,13.4f,Theme.Muted);
+                Line(g,"не открылся самостоятельно.",24,358,440,21,13.4f,Theme.Muted);
+            }
+            Design.Rule(g,24,413,464);
+            Line(g,"Значок в трее",24,421,224,23,14.2f,Theme.Ink,true);
+            Line(g,Marks.Names[o.Mark],24,443,221,20,12.8f,Theme.Muted);
+        }
+    }
+
+    internal sealed class SwitchPrompt : Form
+    {
+        readonly string[] lines;
+        readonly int extra;
+        internal SwitchPrompt(string target)
+        {
+            Text="Смена VPN"; AccessibleName=Text+" · "+target;
+            AutoScaleMode=AutoScaleMode.None;
+            FormBorderStyle=FormBorderStyle.None; ShowInTaskbar=false; StartPosition=FormStartPosition.CenterParent;
+            BackColor=Theme.Paper; ForeColor=Theme.Ink; DoubleBuffered=true;
+            // Keep similar long profile names distinguishable in the confirmation dialog.
+            var parts=new System.Collections.Generic.List<string>();
+            string remaining="Профиль  ·  "+target;
+            using(var g=Graphics.FromHwnd(IntPtr.Zero))
+            using(var f=Design.FontOf(14)) {
+                while(remaining.Length>0) {
+                    int n=remaining.Length;
+                    while(n>1 && Design.WidthOf(g,remaining.Substring(0,n),f)>Design.U(340)) n--;
+                    parts.Add(remaining.Substring(0,n));
+                    remaining=remaining.Substring(n);
+                }
+            }
+            lines=parts.ToArray();
+            extra=(lines.Length-1)*21;
+            ClientSize=new Size(Design.U(388),Design.U(195+extra));
+            var cancel=new ActionButton("Отмена",Design.R(133,137+extra,100,36),()=>DialogResult=DialogResult.Cancel);
+            var accept=new ActionButton("Подключить",Design.R(242,137+extra,124,36),()=>DialogResult=DialogResult.Yes){Kind=ButtonKind.Primary};
+            Controls.Add(cancel); Controls.Add(accept);
+            CancelButton=cancel; AcceptButton=cancel; ActiveControl=cancel;
+        }
+        protected override void OnHandleCreated(EventArgs e) { base.OnHandleCreated(e); Theme.Window(Handle); }
+        protected override void OnPaint(PaintEventArgs e)
+        {
+            base.OnPaint(e);
+            var g=e.Graphics;
+            g.SmoothingMode=SmoothingMode.AntiAlias;
+            Design.Round(g,ClientRectangle,Color.Transparent,Design.U(8),Theme.Edge);
+            Design.Text(g,"Подключить VPN?",22,17,344,28,17,Theme.Title,true);
+            for(int i=0;i<lines.Length;i++) Design.Text(g,lines[i],22,49+21*i,344,22,14,Theme.Ink);
+            Design.Text(g,"Связь может временно прерваться. Если VPN",22,77+extra,344,21,13.4f,Theme.Muted);
+            Design.Text(g,"не подключится, проверьте его в WireSock.",22,97+extra,344,21,13.4f,Theme.Muted);
         }
     }
 }

@@ -12,6 +12,7 @@ namespace Guardian
     {
         internal bool ChatAuto=true, VpnAuto=Wire.Enabled, Failover=Wire.HasBackup, SecondFirst=false;
         internal int Mark=3;
+        internal Appearance Look=Appearance.System;
         internal DateTime PauseUntil=DateTime.MinValue;
         internal string Primary { get { return Wire.HasBackup && SecondFirst ? Wire.Second : Wire.First; } }
         internal bool Paused { get { return PauseUntil>DateTime.UtcNow; } }
@@ -25,6 +26,9 @@ namespace Guardian
                 s.Failover=Wire.HasBackup && Object.Equals(key.GetValue("Failover",1),1);
                 s.SecondFirst=Wire.HasBackup && Object.Equals(key.GetValue("ProfileRevision"),Installation.Revision)
                     && Object.Equals(key.GetValue("SecondFirst",0),1);
+                int preference;
+                if(Int32.TryParse(Convert.ToString(key.GetValue("Appearance",0)),out preference) && preference>=0 && preference<=2)
+                    s.Look=(Appearance)preference;
                 int variant;
                 if(Int32.TryParse(Convert.ToString(key.GetValue("Mark",3)),out variant) && variant>=0 && variant<Marks.Names.Length) s.Mark=variant;
                 long ticks;
@@ -131,6 +135,13 @@ namespace Guardian
             ChatNote=VpnNote="";
             CheckSoon();
             Changed();
+        }
+        internal void ChooseAppearance(Appearance choice)
+        {
+            if(choice==Options.Look || !Enum.IsDefined(typeof(Appearance),choice)) return;
+            if(!sample) using(var key=Registry.CurrentUser.CreateSubKey(@"Software\CodexGuardian"))
+                key.SetValue("Appearance",(int)choice);
+            Options.Look=choice;
         }
         internal void ChooseMark(int mark)
         {
